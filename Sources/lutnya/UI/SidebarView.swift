@@ -1,0 +1,351 @@
+import SwiftUI
+import AppKit
+import UniformTypeIdentifiers
+
+/// Reports playlist sidebar rows in the root coordinate space so a window-wide track drop
+/// can tell when the pointer is over a specific playlist row.
+struct PlaylistRowFrameKey: PreferenceKey {
+    static var defaultValue: [UUID: CGRect] = [:]
+    static func reduce(value: inout [UUID: CGRect], nextValue: () -> [UUID: CGRect]) {
+        value.merge(nextValue()) { _, new in new }
+    }
+}
+
+enum DropHandler {
+    @MainActor
+    static func addDroppedTracks(from providers: [NSItemProvider], to playlistID: UUID, store: LibraryStore) -> Bool {
+        loadTrackIDs(from: providers) { ids in
+            store.addTracks(ids, to: playlistID)
+        }
+    }
+
+    /// Window-wide track drop: adds to the currently open playlist, otherwise asks where
+    /// the dropped tracks should go (the playlist picker) so a drop anywhere works.
+    @MainActor
+    static func addDroppedTracksToDestination(from providers: [NSItemProvider], store: LibraryStore) -> Bool {
+        loadTrackIDs(from: providers) { [weak store] ids in
+            guard let store else { return }
+            if let playlistID = store.selectedPlaylistID {
+                store.addTracks(ids, to: playlistID)
+            } else {
+                store.presentPlaylistPicker(for: ids)
+            }
+        }
+    }
+
+    @MainActor
+    private static func loadTrackIDs(from providers: [NSItemProvider], onLoad: @escaping @MainActor ([UUID]) -> Void) -> Bool {
+        guard let provider = providers.first(where: { $0.hasItemConformingToTypeIdentifier(DragPayload.trackType.identifier) }) else { return false }
+        provider.loadDataRepresentation(forTypeIdentifier: DragPayload.trackType.identifier) { data, _ in
+            guard let data, let text = String(data: data, encoding: .utf8) else { return }
+            let ids = DragPayload.parseTrackIDs(from: text)
+            guard !ids.isEmpty else { return }
+            Task { @MainActor in
+                onLoad(ids)
+            }
+        }
+        return true
+    }
+}
+
+struct SidebarView: View {
+    @Environment(LibraryStore.self) private var store
+
+    @State private var showNewPlaylist = false
+    @State private var newPlaylistName = ""
+
+    var body: some View {
+        GeometryReader { geo in
+            ScrollView {
+                VStack(alignment: .leading, spacing: 2) {
+                    sectionLabel("Библиотека")
+
+                    SidebarItem(
+                        icon: "music.note.list",
+                        title: "Все треки",
+                        count: store.library.tracks.count,
+                        isSelected: store.selectedPlaylistID == nil
+                    ) {
+                        store.clearPlaylistSelection()
+                        store.selectedPlaylistID = nil
+                    }
+                    .padding(.top, 2)
+                    .contextMenu {
+                        Button {
+                            store.exportLibraryToFile()
+                        } label: {
+                            Label("Поделиться", systemImage: "square.and.arrow.up")
+                        }
+                    }
+
+                    HStack {
+                        sectionLabel("Плейлисты")
+                        Spacer()
+                        Button {
+                            newPlaylistName = ""
+                            showNewPlaylist = true
+                        } label: {
+                            Image(systemName: "plus")
+                                .font(.system(size: 11, weight: .bold))
+                                .foregroundStyle(Theme.text.opacity(0.9))
+                                .frame(width: 24, height: 24)
+                                .glassCircle(interactive: true)
+                                .contentShape(Circle())
+                        }
+                        .buttonStyle(.plain)
+                        .focusEffectDisabled()
+                        .help("Новый плейлист")
+                    }
+                    .padding(.top, 18)
+
+                    if !store.selectedPlaylistIDs.isEmpty {
+                        playlistSelectionBar
+                            .padding(.top, 4)
+                            .padding(.bottom, 4)
+                    }
+
+                    if store.library.playlists.isEmpty {
+                        Text("Пока пусто. Создайте плейлист,\nчтобы группировать треки.")
+                            .font(.system(size: 12))
+                            .foregroundStyle(Theme.textTertiary)
+                            .lineSpacing(2)
+                            .padding(.horizontal, 10)
+                            .padding(.top, 8)
+                    } else {
+                        ForEach(store.library.playlists) { playlist in
+                            PlaylistSidebarRow(playlist: playlist)
+                        }
+                        .padding(.top, 2)
+                    }
+                }
+                .padding(.horizontal, 10)
+                .padding(.top, 16)
+                .padding(.bottom, 20)
+                .frame(minHeight: geo.size.height, alignment: .top)
+            }
+        }
+        .alert("Новый плейлист", isPresented: $showNewPlaylist) {
+            TextField("Название", text: $newPlaylistName)
+            Button("Создать") {
+                store.createPlaylist(named: newPlaylistName)
+            }
+            Button("Отмена", role: .cancel) {}
+        } message: {
+            Text("Введите название плейлиста")
+        }
+    }
+
+    /// Compact batch-export bar shown above the playlist rows while Shift-selected playlists exist.
+    private var playlistSelectionBar: some View {
+        let count = store.selectedPlaylistIDs.count
+        return HStack(spacing: 2) {
+            HStack(spacing: 5) {
+                Image(systemName: "checkmark.circle.fill")
+                    .font(.system(size: 11, weight: .semibold))
+                    .foregroundStyle(Theme.accent)
+                Text("Выбрано: \(count)")
+                    .font(.system(size: 11.5, weight: .semibold))
+                    .monospacedDigit()
+                    .foregroundStyle(Theme.text)
+                    .lineLimit(1)
+                    .fixedSize(horizontal: true, vertical: false)
+            }
+            .layoutPriority(1)
+
+            Spacer(minLength: 2)
+
+            Button {
+                store.exportSelectedPlaylistsToFile()
+            } label: {
+                HStack(spacing: 4) {
+                    Image(systemName: "square.and.arrow.up")
+                        .font(.system(size: 10, weight: .semibold))
+                    Text("Экспорт")
+                        .font(.system(size: 11, weight: .semibold))
+                        .fixedSize(horizontal: true, vertical: false)
+                }
+                .foregroundStyle(Theme.text)
+                .padding(.horizontal, 9)
+                .frame(height: 26)
+                .glassCapsule(interactive: true)
+                .contentShape(Capsule())
+            }
+            .buttonStyle(.plain)
+            .focusEffectDisabled()
+            .fixedSize(horizontal: true, vertical: false)
+            .help("Экспортировать выбранные плейлисты в один конфиг .la")
+
+            Button {
+                store.clearPlaylistSelection()
+            } label: {
+                Image(systemName: "xmark")
+                    .font(.system(size: 10, weight: .bold))
+                    .foregroundStyle(Theme.textSecondary)
+                    .frame(width: 22, height: 26)
+                    .contentShape(Rectangle())
+            }
+            .buttonStyle(.plain)
+            .focusEffectDisabled()
+            .help("Снять выделение (Esc)")
+        }
+        .padding(.leading, 8)
+        .padding(.trailing, 2)
+        .frame(height: 34)
+        .glassRounded(cornerRadius: 13, tint: Theme.accent.opacity(0.28))
+    }
+
+    private func sectionLabel(_ text: String) -> some View {
+        Text(text.uppercased())
+            .font(.system(size: 10.5, weight: .semibold))
+            .tracking(0.8)
+            .foregroundStyle(Theme.textTertiary)
+            .padding(.horizontal, 10)
+            .padding(.bottom, 4)
+    }
+}
+
+struct SidebarItem: View {
+    let icon: String
+    let title: String
+    let count: Int?
+    let isSelected: Bool
+    let action: () -> Void
+
+    @State private var hovering = false
+
+    var body: some View {
+        Button(action: action) {
+            HStack(spacing: 9) {
+                Image(systemName: icon)
+                    .font(.system(size: 12, weight: .semibold))
+                    .foregroundStyle(isSelected ? Theme.accent : Theme.textSecondary)
+                    .frame(width: 16)
+                Text(title)
+                    .font(.system(size: 13, weight: isSelected ? .semibold : .medium))
+                    .foregroundStyle(isSelected ? Theme.text : Theme.textSecondary)
+                    .lineLimit(1)
+                Spacer(minLength: 4)
+                if let count {
+                    Text("\(count)")
+                        .font(.system(size: 11, weight: .medium))
+                        .monospacedDigit()
+                        .foregroundStyle(Theme.textTertiary)
+                }
+            }
+            .padding(.horizontal, 10)
+            .frame(height: 36)
+            .background(
+                RoundedRectangle(cornerRadius: 11, style: .continuous)
+                    .fill(isSelected ? Theme.accentSoft : (hovering ? Theme.hover : Color.clear))
+            )
+            .overlay(
+                RoundedRectangle(cornerRadius: 11, style: .continuous)
+                    .stroke(isSelected ? Theme.accent.opacity(0.55) : Color.clear, lineWidth: 0.8)
+            )
+            .contentShape(Rectangle())
+        }
+        .buttonStyle(.plain)
+        .focusEffectDisabled()
+        .onHover { hovering = $0 }
+    }
+}
+
+struct PlaylistSidebarRow: View {
+    @Environment(LibraryStore.self) private var store
+    let playlist: Playlist
+
+    @State private var hovering = false
+    @State private var showRename = false
+    @State private var renameText = ""
+
+    private var isSelected: Bool { store.selectedPlaylistID == playlist.id }
+    private var isBulkSelected: Bool { store.selectedPlaylistIDs.contains(playlist.id) }
+
+    private var rowBackground: Color {
+        if isSelected { return Theme.accentSoft }
+        if isBulkSelected { return Theme.accent.opacity(0.11) }
+        if hovering { return Theme.hover }
+        return .clear
+    }
+
+    private var rowBorder: Color {
+        if isBulkSelected { return Theme.accent.opacity(0.45) }
+        return .clear
+    }
+
+    var body: some View {
+        Button {
+            let shift = NSEvent.modifierFlags.contains(.shift)
+            if shift {
+                // Shift-click is pointwise (toggle only this playlist), so leave the open
+                // playlist alone and make sure Esc reaches the window key monitor.
+                NSApp.keyWindow?.makeFirstResponder(nil)
+            }
+            store.handlePlaylistClick(playlist.id, toggleSelection: shift)
+        } label: {
+            HStack(spacing: 9) {
+                Image(systemName: isBulkSelected ? "checkmark.circle.fill" : "music.note.list")
+                    .font(.system(size: 12, weight: .semibold))
+                    .foregroundStyle(isBulkSelected || isSelected ? Theme.accent : Theme.textSecondary)
+                    .frame(width: 16)
+                Text(playlist.name)
+                    .font(.system(size: 13, weight: isSelected || isBulkSelected ? .semibold : .medium))
+                    .foregroundStyle(isSelected ? Theme.text : Theme.textSecondary)
+                    .lineLimit(1)
+                Spacer(minLength: 4)
+                Text("\(playlist.trackIDs.count)")
+                    .font(.system(size: 11, weight: .medium))
+                    .monospacedDigit()
+                    .foregroundStyle(Theme.textTertiary)
+            }
+            .padding(.leading, 10)
+            .padding(.trailing, 10)
+            .frame(height: 36)
+            .background(
+                RoundedRectangle(cornerRadius: 11, style: .continuous)
+                    .fill(rowBackground)
+            )
+            .overlay(
+                RoundedRectangle(cornerRadius: 11, style: .continuous)
+                    .stroke(rowBorder, lineWidth: 0.8)
+            )
+            .contentShape(Rectangle())
+        }
+        .buttonStyle(.plain)
+        .focusEffectDisabled()
+        .help("Shift-клик — выделить несколько плейлистов для экспорта")
+        .onHover { hovering = $0 }
+        .background(
+            GeometryReader { proxy in
+                Color.clear.preference(
+                    key: PlaylistRowFrameKey.self,
+                    value: [playlist.id: proxy.frame(in: .named("root"))]
+                )
+            }
+        )
+        .contextMenu {
+            Button {
+                store.exportPlaylistToFile(playlist.id)
+            } label: {
+                Label("Поделиться", systemImage: "square.and.arrow.up")
+            }
+            Button("Переименовать") {
+                renameText = playlist.name
+                showRename = true
+            }
+            Divider()
+            Button("Удалить плейлист", role: .destructive) {
+                store.deletePlaylist(playlist.id)
+            }
+        }
+        .alert("Переименовать плейлист", isPresented: $showRename) {
+            TextField("Название", text: $renameText)
+            Button("Сохранить") {
+                store.renamePlaylist(playlist.id, to: renameText)
+            }
+            Button("Отмена", role: .cancel) {}
+        } message: {
+            Text("Введите новое название")
+        }
+    }
+}

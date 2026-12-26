@@ -1,0 +1,598 @@
+import AVFoundation
+import AppKit
+import Foundation
+import MediaPlayer
+import Observation
+
+@MainActor
+@Observable
+final class AudioPlayer {
+    // MARK: Observable state
+
+    private(set) var currentTrack: Track?
+    private(set) var isPlaying: Bool = false
+    private(set) var isLoading: Bool = false
+    var currentTime: Double = 0
+    private(set) var duration: Double = 0
+    /// Single repeat mode: loop the current track.
+    var isRepeatEnabled: Bool = false
+    var errorMessage: String?
+
+    var volume: Double {
+        didSet {
+            let v = Float(volume)
+            if player.volume != v { player.volume = v }
+            if oldValue != volume {
+                UserDefaults.standard.set(volume, forKey: "volume")
+                if volume > 0.001 { lastNonZeroVolume = volume }
+            }
+        }
+    }
+
+    private(set) var queue: [Track] = []
+    private(set) var queueIndex: Int = 0
+
+    // MARK: Private
+
+    @ObservationIgnored private let player = AVPlayer()
+    @ObservationIgnored private var timeObserver: Any?
+    @ObservationIgnored private var observers: [Any] = []
+    @ObservationIgnored private var statusObservation: NSKeyValueObservation?
+    @ObservationIgnored private var loadTask: Task<Void, Never>?
+    @ObservationIgnored private var artworkTask: Task<Void, Never>?
+    @ObservationIgnored private var urlCache: [UUID: (url: URL, expiry: Date)] = [:]
+    @ObservationIgnored private var remoteTokens: [Any] = []
+    @ObservationIgnored private var currentArtwork: NSImage?
+    @ObservationIgnored private var didSetupRemote = false
+    @ObservationIgnored private var lastNonZeroVolume: Double = 0.8
+    /// Set once the current item has finished so end-of-stream ticks/notifications are handled once.
+    @ObservationIgnored private var didFinishCurrent = false
+    /// Called when a local track cannot be found on disk so the library can drop the broken link.
+    @ObservationIgnored var onBrokenLocalTrack: ((Track) -> Void)?
+    /// Last VK track whose expired/private stream URL was refreshed once by re-resolving it.
+    @ObservationIgnored private var vkRetryTrackID: UUID?
+
+    init() {
+        let saved = UserDefaults.standard.object(forKey: "volume") as? Double ?? 0.8
+        self.volume = min(max(saved, 0), 1)
+        self.lastNonZeroVolume = self.volume > 0.001 ? self.volume : 0.8
+        player.volume = Float(self.volume)
+        player.automaticallyWaitsToMinimizeStalling = true
+
+        setupTimeObserver()
+        setupItemNotifications()
+        setupRemoteCommands()
+        setupKeyMonitor()
+    }
+
+    // MARK: - Public controls
+
+    func play(track: Track, queue: [Track]) {
+        vkRetryTrackID = nil
+        self.queue = queue.isEmpty ? [track] : queue
+        if let idx = self.queue.firstIndex(where: { $0.id == track.id }) {
+            queueIndex = idx
+        } else {
+            self.queue = [track]
+            queueIndex = 0
+        }
+        loadCurrent(autoPlay: true)
+    }
+
+    /// Plays the given list in its current order.
+    func playAll(_ tracks: [Track]) {
+        guard let first = tracks.first else { return }
+        play(track: first, queue: tracks)
+    }
+
+    /// Shuffles the given list (e.g. the selected playlist) and starts playback.
+    func shuffleAndPlay(_ tracks: [Track]) {
+        guard !tracks.isEmpty else { return }
+        var mixed = tracks.shuffled()
+        // Avoid the shuffle looking like a no-op when the list has several tracks.
+        if mixed.count > 1, mixed.first?.id == tracks.first?.id {
+            mixed.swapAt(0, Int.random(in: 1..<mixed.count))
+        }
+        play(track: mixed[0], queue: mixed)
+    }
+
+    func togglePlayPause() {
+        guard currentTrack != nil || !queue.isEmpty else { return }
+        if isLoading { return }
+        if isPlaying { pause() } else { resume() }
+    }
+
+    func pause() {
+        player.pause()
+        isPlaying = false
+        updateNowPlaying()
+    }
+
+    func resume() {
+        if currentTrack == nil, !queue.isEmpty {
+            loadCurrent(autoPlay: true)
+            return
+        }
+        guard currentTrack != nil else { return }
+        if player.currentItem == nil || player.currentItem?.status == .failed {
+            loadCurrent(autoPlay: true)
+            return
+        }
+        // Restart if the track has ended.
+        if duration > 0, currentTime >= duration - 0.5 {
+            seek(to: 0)
+        }
+        player.play()
+        isPlaying = true
+        updateNowPlaying()
+    }
+
+    func stop() {
+        loadTask?.cancel()
+        artworkTask?.cancel()
+        statusObservation?.invalidate()
+        statusObservation = nil
+        player.pause()
+        player.replaceCurrentItem(with: nil)
+        currentTrack = nil
+        isPlaying = false
+        isLoading = false
+        currentTime = 0
+        duration = 0
+        currentArtwork = nil
+        didFinishCurrent = false
+        MPNowPlayingInfoCenter.default().nowPlayingInfo = nil
+        MPNowPlayingInfoCenter.default().playbackState = .stopped
+    }
+
+    func next() {
+        guard !queue.isEmpty else { return }
+        if queueIndex + 1 < queue.count {
+            queueIndex += 1
+            loadCurrent(autoPlay: true)
+        } else {
+            endOfQueue()
+        }
+    }
+
+    func previous() {
+        guard !queue.isEmpty else { return }
+        if currentTime > 3.0 {
+            seek(to: 0)
+            return
+        }
+        if queueIndex > 0 {
+            queueIndex -= 1
+            loadCurrent(autoPlay: true)
+        } else {
+            seek(to: 0)
+        }
+    }
+
+    func seek(to seconds: Double) {
+        guard currentTrack != nil, seconds.isFinite else { return }
+        let upper = duration > 0 ? duration : max(seconds, 0)
+        let clamped = min(max(seconds, 0), upper)
+        currentTime = clamped
+        let time = CMTime(seconds: clamped, preferredTimescale: 600)
+        player.seek(to: time, toleranceBefore: .zero, toleranceAfter: .zero)
+        updateNowPlaying()
+    }
+
+    /// Keeps the active queue/current item in sync when title or artist is edited in the library.
+    func applyMetadataUpdate(_ track: Track) {
+        for i in queue.indices where queue[i].id == track.id {
+            queue[i] = track
+        }
+        guard currentTrack?.id == track.id else { return }
+        currentTrack = track
+        updateNowPlaying()
+    }
+
+    func toggleRepeat() {
+        isRepeatEnabled.toggle()
+    }
+
+    /// Mute / unmute by tapping the speaker icon next to the volume slider.
+    func toggleMute() {
+        if volume > 0.001 {
+            lastNonZeroVolume = volume
+            volume = 0
+        } else {
+            volume = min(max(lastNonZeroVolume, 0.05), 1)
+        }
+    }
+
+    // MARK: - Loading
+
+    private func loadCurrent(autoPlay: Bool) {
+        // Skip broken local links (file deleted or moved), drop them from the library and
+        // continue with the next playable queue item.
+        while queue.indices.contains(queueIndex) {
+            let candidate = queue[queueIndex]
+            if LibraryStore.isLocalTrack(candidate), !LibraryStore.localFileExists(candidate) {
+                discardMissingLocalTrack(candidate)
+                continue
+            }
+            break
+        }
+        guard queue.indices.contains(queueIndex) else {
+            queue.removeAll()
+            queueIndex = 0
+            stop()
+            return
+        }
+        let track = queue[queueIndex]
+
+        loadTask?.cancel()
+        artworkTask?.cancel()
+        let trackID = track.id
+
+        currentTrack = track
+        isLoading = true
+        isPlaying = false
+        currentTime = 0
+        duration = track.duration ?? 0
+        currentArtwork = nil
+        errorMessage = nil
+        updateNowPlaying()
+
+        loadTask = Task { [weak self] in
+            guard let self else { return }
+            do {
+                let url = try await self.resolveURL(for: track)
+                try Task.checkCancellation()
+                guard self.currentTrack?.id == trackID else { return }
+                self.startPlayback(url: url, track: track, autoPlay: autoPlay)
+                // Watchdog: if the item never becomes ready, surface an error.
+                try? await Task.sleep(nanoseconds: 20_000_000_000)
+                guard !Task.isCancelled else { return }
+                if self.currentTrack?.id == trackID, self.isLoading {
+                    self.fail(message: "Поток не отвечает. Попробуйте ещё раз.")
+                }
+            } catch is CancellationError {
+                // Superseded by another load.
+            } catch {
+                guard !Task.isCancelled, self.currentTrack?.id == trackID else { return }
+                self.fail(message: error.localizedDescription)
+            }
+        }
+    }
+
+    private func discardMissingLocalTrack(_ track: Track) {
+        let removedBefore = queue.prefix(queueIndex).filter { $0.id == track.id }.count
+        queue.removeAll { $0.id == track.id }
+        queueIndex = max(0, queueIndex - removedBefore)
+        onBrokenLocalTrack?(track)
+    }
+
+    private func resolveURL(for track: Track) async throws -> URL {
+        if track.isDirect {
+            let raw: String = track.streamURL ?? track.sourceURL
+            if let url = URL(string: raw) { return url }
+        }
+        if let cached = urlCache[track.id], cached.expiry > Date() {
+            return cached.url
+        }
+        let url = try await LinkExtractor.resolveStreamURL(for: track)
+        urlCache[track.id] = (url, Date().addingTimeInterval(25 * 60))
+        return url
+    }
+
+    private func startPlayback(url: URL, track: Track, autoPlay: Bool) {
+        let item = makePlayerItem(for: url)
+        observeItem(item, trackID: track.id)
+        didFinishCurrent = false
+        player.replaceCurrentItem(with: item)
+        if autoPlay {
+            player.play()
+            isPlaying = true
+        }
+        updateNowPlaying()
+        loadArtwork(for: track)
+    }
+
+    /// Builds an AVPlayerItem. Some CDNs (Google Video) require an Origin header; AVPlayer's own
+    /// headers are rejected with 403, so we pass browser-like headers through AVURLAsset.
+    /// VK audio CDNs are likewise requested with the VK web-client browser headers.
+    private func makePlayerItem(for url: URL) -> AVPlayerItem {
+        let host = url.host?.lowercased() ?? ""
+        if host.contains("googlevideo.com") || host.contains("youtube.com") || host.contains("ytimg.com") {
+            let headers: [String: String] = [
+                "Origin": "https://www.youtube.com",
+                "Referer": "https://www.youtube.com/",
+                "User-Agent": "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36"
+            ]
+            let asset = AVURLAsset(url: url, options: ["AVURLAssetHTTPHeaderFieldsKey": headers])
+            return AVPlayerItem(asset: asset)
+        }
+        if host.contains("vkuseraudio") || host.contains("vk-cdn") || host.contains("vkuser")
+            || host.contains("userapi") || host.contains("vk.ru") || host.contains("vk.com") || host.contains("vk.me") {
+            let headers: [String: String] = [
+                "Origin": "https://vk.ru",
+                "Referer": "https://vk.ru/",
+                "User-Agent": VKMusic.webUserAgent
+            ]
+            let asset = AVURLAsset(url: url, options: ["AVURLAssetHTTPHeaderFieldsKey": headers])
+            return AVPlayerItem(asset: asset)
+        }
+        return AVPlayerItem(url: url)
+    }
+
+    private func observeItem(_ item: AVPlayerItem, trackID: UUID) {
+        statusObservation?.invalidate()
+        statusObservation = item.observe(\.status, options: [.new]) { [weak self] item, _ in
+            let status = item.status
+            let error = item.error
+            Task { @MainActor [weak self] in
+                guard let self, self.currentTrack?.id == trackID, self.player.currentItem === item else { return }
+                switch status {
+                case .readyToPlay:
+                    self.isLoading = false
+                    self.vkRetryTrackID = nil
+                    self.adoptItemDurationIfNeeded(item)
+                    self.updateNowPlaying()
+                case .failed:
+                    self.handleItemFailure(trackID: trackID, message: error?.localizedDescription ?? "Ошибка воспроизведения")
+                default:
+                    break
+                }
+            }
+        }
+    }
+
+    private func handleItemFailure(trackID: UUID, message: String) {
+        guard currentTrack?.id == trackID else { return }
+        if let track = queue.first(where: { $0.id == trackID }) ?? currentTrack,
+           LibraryStore.isLocalTrack(track), !LibraryStore.localFileExists(track) {
+            // The file vanished between lookup and AVPlayer start: let loadCurrent prune it
+            // and move on to the next queue item.
+            loadCurrent(autoPlay: true)
+            return
+        }
+        // VK stream URLs are signed and expire: on the first failure re-resolve a fresh URL
+        // once before surfacing the playback error.
+        if let track = queue.first(where: { $0.id == trackID }) ?? currentTrack,
+           let page = URL(string: track.sourceURL), VKMusic.isVKTrackLink(page),
+           vkRetryTrackID != trackID {
+            vkRetryTrackID = trackID
+            urlCache.removeValue(forKey: trackID)
+            loadCurrent(autoPlay: true)
+            return
+        }
+        fail(message: message)
+    }
+
+    private func fail(message: String) {
+        isLoading = false
+        isPlaying = false
+        player.pause()
+        if let itemError = player.currentItem?.error {
+            NSLog("lutnya: playback failed: %@ | underlying: %@", message, String(describing: itemError))
+        } else {
+            NSLog("lutnya: playback failed: %@", message)
+        }
+        errorMessage = message
+        updateNowPlaying()
+    }
+
+    private func endOfQueue() {
+        isPlaying = false
+        player.pause()
+        if duration > 0 { currentTime = duration }
+        updateNowPlaying()
+    }
+
+    // MARK: - Time & notifications
+
+    private func setupTimeObserver() {
+        let interval = CMTime(seconds: 0.25, preferredTimescale: 600)
+        timeObserver = player.addPeriodicTimeObserver(forInterval: interval, queue: .main) { [weak self] time in
+            let seconds = time.seconds
+            Task { @MainActor [weak self] in
+                self?.handleTick(seconds)
+            }
+        }
+    }
+
+    /// Uses the duration from the player item only when metadata did not provide one.
+    /// (Some CDN streams report a doubled duration in their container.)
+    private func adoptItemDurationIfNeeded(_ item: AVPlayerItem) {
+        let known = currentTrack?.duration ?? 0
+        guard known <= 0 else { return }
+        let seconds = item.duration.seconds
+        if seconds.isFinite, seconds > 0 {
+            duration = seconds
+        }
+    }
+
+    /// Called when the current track has finished (either by our own duration check or by
+    /// AVPlayer's end notification). Handles repeat-one or advances to the next queue item.
+    private func finishCurrentTrack() {
+        guard !didFinishCurrent else { return }
+        didFinishCurrent = true
+
+        if isRepeatEnabled {
+            currentTime = 0
+            player.seek(to: .zero, toleranceBefore: .zero, toleranceAfter: .zero)
+            player.play()
+            isPlaying = true
+            updateNowPlaying()
+            return
+        }
+
+        if queueIndex + 1 < queue.count {
+            queueIndex += 1
+            loadCurrent(autoPlay: true)
+        } else {
+            endOfQueue()
+        }
+    }
+
+    private func handleTick(_ seconds: Double) {
+        guard isPlaying, seconds.isFinite, seconds >= 0 else { return }
+
+        // Some CDN streams (YouTube via yt-dlp) report a container timeline far longer than the
+        // real track (e.g. 2× the metadata duration), so AVPlayer never reaches its own end at
+        // the real track length. Only in that case finish by the metadata duration; otherwise
+        // the item's real end / end notification is used so slightly rounded metadata cannot
+        // clip the tail of a track.
+        if duration > 0, seconds >= duration - 0.1, itemTimelineIsLonger {
+            currentTime = duration
+            finishCurrentTrack()
+            return
+        }
+
+        if didFinishCurrent {
+            // A repeat restart (seek to zero) is in flight; ignore stale end-time ticks
+            // until the playhead actually reports a position near the start again.
+            let threshold = duration > 0 ? max(duration - 0.5, 0.5) : 1.0
+            guard seconds < threshold else { return }
+            didFinishCurrent = false
+        }
+
+        currentTime = seconds
+
+        if let item = player.currentItem, (currentTrack?.duration ?? 0) <= 0 {
+            let itemDuration = item.duration.seconds
+            if itemDuration.isFinite, itemDuration > 0, abs(duration - itemDuration) > 0.5 {
+                duration = itemDuration
+                updateNowPlaying()
+            }
+        }
+    }
+
+    /// True when AVPlayer's item reports a duration clearly longer than the real metadata
+    /// duration (the doubled-timeline CDN case). Small differences from rounded metadata are ignored.
+    private var itemTimelineIsLonger: Bool {
+        guard let item = player.currentItem else { return false }
+        let itemDuration = item.duration.seconds
+        guard itemDuration.isFinite, itemDuration > 0 else { return false }
+        return itemDuration > duration * 1.25 + 1.0
+    }
+
+    private func setupItemNotifications() {
+        let center = NotificationCenter.default
+        center.addObserver(forName: .AVPlayerItemDidPlayToEndTime, object: nil, queue: .main) { [weak self] note in
+            let item = note.object as? AVPlayerItem
+            Task { @MainActor [weak self] in
+                guard let self, let item, item === self.player.currentItem,
+                      self.isPlaying, !self.isLoading else { return }
+                self.finishCurrentTrack()
+            }
+        }.store(in: &observers)
+
+        center.addObserver(forName: .AVPlayerItemFailedToPlayToEndTime, object: nil, queue: .main) { [weak self] note in
+            let item = note.object as? AVPlayerItem
+            let error = note.userInfo?[AVPlayerItemFailedToPlayToEndTimeErrorKey] as? Error
+            Task { @MainActor [weak self] in
+                guard let self, let item, item === self.player.currentItem,
+                      let trackID = self.currentTrack?.id else { return }
+                self.handleItemFailure(trackID: trackID, message: error?.localizedDescription ?? "Ошибка воспроизведения")
+            }
+        }.store(in: &observers)
+    }
+
+    @ObservationIgnored private var keyMonitor: Any?
+
+    /// Plain Space toggles playback unless the user is typing in a text field.
+    private func setupKeyMonitor() {
+        keyMonitor = NSEvent.addLocalMonitorForEvents(matching: .keyDown) { [weak self] event in
+            guard event.keyCode == 49,
+                  event.modifierFlags.intersection([.command, .option, .control, .shift]).isEmpty else {
+                return event
+            }
+            if NSApp.keyWindow?.firstResponder is NSTextView { return event }
+            Task { @MainActor [weak self] in self?.togglePlayPause() }
+            return nil
+        }
+    }
+
+    // MARK: - Artwork
+
+    private func loadArtwork(for track: Track) {
+        artworkTask?.cancel()
+        let trackID = track.id
+        artworkTask = Task { [weak self] in
+            let image = await ArtworkStore.shared.image(for: track)
+            guard !Task.isCancelled, let self, self.currentTrack?.id == trackID else { return }
+            self.currentArtwork = image
+            self.updateNowPlaying()
+        }
+    }
+
+    // MARK: - Now Playing & media keys
+
+    private func updateNowPlaying() {
+        let center = MPNowPlayingInfoCenter.default()
+        guard let track = currentTrack else {
+            center.nowPlayingInfo = nil
+            center.playbackState = .stopped
+            return
+        }
+        var info: [String: Any] = [
+            MPMediaItemPropertyTitle: track.displayTitle,
+            MPMediaItemPropertyArtist: track.displayArtist,
+            MPMediaItemPropertyPlaybackDuration: duration,
+            MPNowPlayingInfoPropertyElapsedPlaybackTime: currentTime,
+            MPNowPlayingInfoPropertyPlaybackRate: isPlaying ? 1.0 : 0.0,
+            MPNowPlayingInfoPropertyDefaultPlaybackRate: 1.0
+        ]
+        if let image = currentArtwork {
+            info[MPMediaItemPropertyArtwork] = MPMediaItemArtwork(boundsSize: image.size) { _ in image }
+        }
+        center.nowPlayingInfo = info
+        center.playbackState = isPlaying ? .playing : .paused
+    }
+
+    private func setupRemoteCommands() {
+        guard !didSetupRemote else { return }
+        didSetupRemote = true
+        let center = MPRemoteCommandCenter.shared()
+
+        center.playCommand.isEnabled = true
+        _ = center.playCommand.addTarget { [weak self] _ in
+            Task { @MainActor in self?.resume() }
+            return .success
+        }
+
+        center.pauseCommand.isEnabled = true
+        _ = center.pauseCommand.addTarget { [weak self] _ in
+            Task { @MainActor in self?.pause() }
+            return .success
+        }
+
+        center.togglePlayPauseCommand.isEnabled = true
+        _ = center.togglePlayPauseCommand.addTarget { [weak self] _ in
+            Task { @MainActor in self?.togglePlayPause() }
+            return .success
+        }
+
+        center.nextTrackCommand.isEnabled = true
+        _ = center.nextTrackCommand.addTarget { [weak self] _ in
+            Task { @MainActor in self?.next() }
+            return .success
+        }
+
+        center.previousTrackCommand.isEnabled = true
+        _ = center.previousTrackCommand.addTarget { [weak self] _ in
+            Task { @MainActor in self?.previous() }
+            return .success
+        }
+
+        center.changePlaybackPositionCommand.isEnabled = true
+        _ = center.changePlaybackPositionCommand.addTarget { [weak self] event in
+            let position = (event as? MPChangePlaybackPositionCommandEvent)?.positionTime
+            Task { @MainActor in
+                if let position { self?.seek(to: position) }
+            }
+            return .success
+        }
+    }
+}
+
+private extension NSObjectProtocol {
+    func store(in array: inout [Any]) {
+        array.append(self)
+    }
+}
