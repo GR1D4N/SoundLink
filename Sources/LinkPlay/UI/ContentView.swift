@@ -42,7 +42,8 @@ struct ContentView: View {
                             }
                             .padding(.horizontal, 14)
                             .padding(.top, 4)
-                            .padding(.bottom, 24)
+                            // Leave room above the floating player bar when scrolled to the end.
+                            .padding(.bottom, 124)
                         }
                         .scrollIndicators(.automatic)
                         .onAppear { proxy.scrollTo("list-top", anchor: .top) }

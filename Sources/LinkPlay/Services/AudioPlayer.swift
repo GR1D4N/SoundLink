@@ -49,8 +49,11 @@ final class AudioPlayer {
     @ObservationIgnored private var didFinishCurrent = false
     /// Called when a local track cannot be found on disk so the library can drop the broken link.
     @ObservationIgnored var onBrokenLocalTrack: ((Track) -> Void)?
-    /// Last VK track whose expired/private stream URL was refreshed once by re-resolving it.
-    @ObservationIgnored private var vkRetryTrackID: UUID?
+    /// Track whose stream URL is being refreshed by re-resolving it (YouTube/VK expired URLs).
+    @ObservationIgnored private var streamRetryTrackID: UUID?
+    @ObservationIgnored private var streamRetryAttempts: Int = 0
+    /// Playback position to restore once a freshly resolved stream becomes ready.
+    @ObservationIgnored private var resumeAfterReload: Double?
 
     init() {
         let saved = UserDefaults.standard.object(forKey: "volume") as? Double ?? 0.8
@@ -68,7 +71,9 @@ final class AudioPlayer {
     // MARK: - Public controls
 
     func play(track: Track, queue: [Track]) {
-        vkRetryTrackID = nil
+        streamRetryTrackID = nil
+        streamRetryAttempts = 0
+        resumeAfterReload = nil
         self.queue = queue.isEmpty ? [track] : queue
         if let idx = self.queue.firstIndex(where: { $0.id == track.id }) {
             queueIndex = idx
@@ -115,6 +120,8 @@ final class AudioPlayer {
         }
         guard currentTrack != nil else { return }
         if player.currentItem == nil || player.currentItem?.status == .failed {
+            streamRetryTrackID = nil
+            streamRetryAttempts = 0
             loadCurrent(autoPlay: true)
             return
         }
@@ -141,6 +148,9 @@ final class AudioPlayer {
         duration = 0
         currentArtwork = nil
         didFinishCurrent = false
+        streamRetryTrackID = nil
+        streamRetryAttempts = 0
+        resumeAfterReload = nil
         MPNowPlayingInfoCenter.default().nowPlayingInfo = nil
         MPNowPlayingInfoCenter.default().playbackState = .stopped
     }
@@ -205,7 +215,7 @@ final class AudioPlayer {
 
     // MARK: - Loading
 
-    private func loadCurrent(autoPlay: Bool) {
+    private func loadCurrent(autoPlay: Bool, resumeAt: Double? = nil) {
         // Skip broken local links (file deleted or moved), drop them from the library and
         // continue with the next playable queue item.
         while queue.indices.contains(queueIndex) {
@@ -223,6 +233,10 @@ final class AudioPlayer {
             return
         }
         let track = queue[queueIndex]
+        if currentTrack?.id != track.id {
+            streamRetryTrackID = nil
+            streamRetryAttempts = 0
+        }
 
         loadTask?.cancel()
         artworkTask?.cancel()
@@ -235,6 +249,7 @@ final class AudioPlayer {
         duration = track.duration ?? 0
         currentArtwork = nil
         errorMessage = nil
+        resumeAfterReload = resumeAt
         updateNowPlaying()
 
         loadTask = Task { [weak self] in
@@ -248,13 +263,14 @@ final class AudioPlayer {
                 try? await Task.sleep(nanoseconds: 20_000_000_000)
                 guard !Task.isCancelled else { return }
                 if self.currentTrack?.id == trackID, self.isLoading {
-                    self.fail(message: "Поток не отвечает. Попробуйте ещё раз.")
+                    self.fail(message: "Поток не отвечает уже 20 секунд. Проверьте подключение к интернету и попробуйте снова.")
                 }
             } catch is CancellationError {
                 // Superseded by another load.
             } catch {
                 guard !Task.isCancelled, self.currentTrack?.id == trackID else { return }
-                self.fail(message: error.localizedDescription)
+                let info = PlaybackErrorDescriber.describe(error: error, track: track)
+                self.fail(message: info.message, error: error)
             }
         }
     }
@@ -329,11 +345,21 @@ final class AudioPlayer {
                 switch status {
                 case .readyToPlay:
                     self.isLoading = false
-                    self.vkRetryTrackID = nil
                     self.adoptItemDurationIfNeeded(item)
+                    if let target = self.resumeAfterReload {
+                        self.resumeAfterReload = nil
+                        let upper = self.duration > 0 ? max(self.duration - 0.5, 0) : target
+                        let clamped = min(max(target, 0), upper)
+                        self.currentTime = clamped
+                        self.player.seek(
+                            to: CMTime(seconds: clamped, preferredTimescale: 600),
+                            toleranceBefore: .zero,
+                            toleranceAfter: .zero
+                        )
+                    }
                     self.updateNowPlaying()
                 case .failed:
-                    self.handleItemFailure(trackID: trackID, message: error?.localizedDescription ?? "Ошибка воспроизведения")
+                    self.handleItemFailure(trackID: trackID, error: error, item: item)
                 default:
                     break
                 }
@@ -341,45 +367,75 @@ final class AudioPlayer {
         }
     }
 
-    private func handleItemFailure(trackID: UUID, message: String) {
+    private func handleItemFailure(trackID: UUID, error: Error?, item: AVPlayerItem?) {
         guard currentTrack?.id == trackID else { return }
-        if let track = queue.first(where: { $0.id == trackID }) ?? currentTrack,
-           LibraryStore.isLocalTrack(track), !LibraryStore.localFileExists(track) {
+        let failedTrack = queue.first(where: { $0.id == trackID }) ?? currentTrack
+        if let failedTrack, LibraryStore.isLocalTrack(failedTrack), !LibraryStore.localFileExists(failedTrack) {
             // The file vanished between lookup and AVPlayer start: let loadCurrent prune it
             // and move on to the next queue item.
             loadCurrent(autoPlay: true)
             return
         }
-        // VK stream URLs are signed and expire: on the first failure re-resolve a fresh URL
-        // once before surfacing the playback error.
-        if let track = queue.first(where: { $0.id == trackID }) ?? currentTrack,
-           let page = URL(string: track.sourceURL), VKMusic.isVKTrackLink(page),
-           vkRetryTrackID != trackID {
-            vkRetryTrackID = trackID
-            urlCache.removeValue(forKey: trackID)
-            loadCurrent(autoPlay: true)
-            return
+
+        let underlying = error ?? item?.error
+        let info = PlaybackErrorDescriber.describe(error: underlying, item: item, track: failedTrack)
+        NSLog(
+            "LinkPlay: playback error: %@ | status=%ld | underlying=%@",
+            info.message,
+            item?.status.rawValue ?? -1,
+            String(describing: underlying)
+        )
+
+        // YouTube/VK stream URLs expire or occasionally resolve to a 403 URL: re-resolve a
+        // fresh stream URL a limited number of times before failing and auto-skipping.
+        if let failedTrack, info.isRetryable {
+            let maxAttempts = PlaybackErrorDescriber.isYouTubeTrack(failedTrack)
+                ? 2
+                : (PlaybackErrorDescriber.isVKTrack(failedTrack) ? 1 : 0)
+            if maxAttempts > 0 {
+                if streamRetryTrackID != trackID {
+                    streamRetryTrackID = trackID
+                    streamRetryAttempts = 0
+                }
+                if streamRetryAttempts < maxAttempts {
+                    streamRetryAttempts += 1
+                    urlCache.removeValue(forKey: trackID)
+                    let resume = currentTime > 1.5 ? currentTime : nil
+                    NSLog(
+                        "LinkPlay: refreshing stream URL for «%@» (attempt %d/%d)",
+                        failedTrack.displayTitle,
+                        streamRetryAttempts,
+                        maxAttempts
+                    )
+                    loadCurrent(autoPlay: true, resumeAt: resume)
+                    return
+                }
+            }
         }
-        fail(message: message)
+        fail(message: info.message, error: underlying)
     }
 
-    private func fail(message: String) {
+    private func fail(message: String, error: Error? = nil) {
         isLoading = false
         isPlaying = false
         player.pause()
         let failedTrack = currentTrack
-        if let itemError = player.currentItem?.error {
-            NSLog("LinkPlay: playback failed: %@ | underlying: %@", message, String(describing: itemError))
+        let underlying = error ?? player.currentItem?.error
+        if let underlying {
+            NSLog("LinkPlay: playback failed: %@ | underlying: %@", message, String(describing: underlying))
         } else {
             NSLog("LinkPlay: playback failed: %@", message)
         }
         // Drop the failed item so its late notifications/ticks cannot leak into the next load.
         player.replaceCurrentItem(with: nil)
+        resumeAfterReload = nil
 
         // Auto-skip: a playback error moves on to the next queue item instead of stopping.
         if queueIndex + 1 < queue.count {
             let skippedTitle = failedTrack?.displayTitle ?? "трек"
             queueIndex += 1
+            streamRetryTrackID = nil
+            streamRetryAttempts = 0
             loadCurrent(autoPlay: true)
             // RootView surfaces errorMessage as a toast; the next track is already loading.
             errorMessage = "Пропущен трек «\(skippedTitle)»: \(message)"
@@ -502,7 +558,7 @@ final class AudioPlayer {
             Task { @MainActor [weak self] in
                 guard let self, let item, item === self.player.currentItem,
                       let trackID = self.currentTrack?.id else { return }
-                self.handleItemFailure(trackID: trackID, message: error?.localizedDescription ?? "Ошибка воспроизведения")
+                self.handleItemFailure(trackID: trackID, error: error, item: item)
             }
         }.store(in: &observers)
     }

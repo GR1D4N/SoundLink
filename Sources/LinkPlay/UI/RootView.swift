@@ -18,22 +18,30 @@ struct RootView: View {
             VStack(spacing: 0) {
                 TopBar()
 
-                HStack(spacing: 12) {
-                    SidebarView()
-                        .frame(width: 232)
-                        .glassRounded(cornerRadius: 24)
+                // The track list runs all the way to the bottom edge and scrolls behind the
+                // floating Liquid Glass player bar, which stays on top of it.
+                ZStack(alignment: .bottom) {
+                    HStack(alignment: .top, spacing: 12) {
+                        SidebarView()
+                            .frame(width: 232)
+                            .glassRounded(cornerRadius: 24)
+                            .padding(.bottom, 110)
 
-                    ContentView()
-                        .frame(maxWidth: .infinity, maxHeight: .infinity)
-                }
-                .padding(.horizontal, 12)
-                .padding(.top, 2)
-                .padding(.bottom, 10)
-
-                PlayerBar()
-                    .glassRounded(cornerRadius: 28)
+                        ContentView()
+                            .frame(maxWidth: .infinity, maxHeight: .infinity)
+                            // Stop at the bottom edge of the player bar so rows never peek
+                            // out below it into the window margin.
+                            .padding(.bottom, 12)
+                    }
                     .padding(.horizontal, 12)
-                    .padding(.bottom, 12)
+                    .padding(.top, 2)
+                    .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .top)
+
+                    PlayerBar()
+                        .glassRounded(cornerRadius: 28)
+                        .padding(.horizontal, 12)
+                        .padding(.bottom, 12)
+                }
             }
 
             if isDropTargeted {

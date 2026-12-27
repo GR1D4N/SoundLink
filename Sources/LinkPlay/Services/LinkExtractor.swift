@@ -481,11 +481,53 @@ enum LinkExtractor {
     static func errorMessage(from result: ProcessResult) -> String {
         let text = String(data: result.stderr, encoding: .utf8) ?? ""
         let lines = text.split(whereSeparator: \.isNewline).map { String($0).trimmed }.filter { !$0.isEmpty }
+        let raw: String
         if let errLine = lines.last(where: { $0.uppercased().hasPrefix("ERROR:") }) {
-            let cleaned = String(errLine.dropFirst("ERROR:".count)).trimmed
-            return String(cleaned.prefix(280))
+            raw = String(errLine.dropFirst("ERROR:".count)).trimmed
+        } else if let last = lines.last {
+            raw = last
+        } else {
+            return "yt-dlp завершился с кодом \(result.exitCode)"
         }
-        if let last = lines.last { return String(last.prefix(280)) }
-        return "yt-dlp завершился с кодом \(result.exitCode)"
+        return friendlyToolError(raw)
+    }
+
+    /// Translates the most common yt-dlp / YouTube failures into short Russian explanations,
+    /// keeping the original text as a fallback for unfamiliar errors.
+    static func friendlyToolError(_ raw: String) -> String {
+        let lower = raw.lowercased()
+        if lower.contains("requested format is not available") || lower.contains("no video formats found") {
+            return "Источник не отдал аудиопоток в поддерживаемом формате. Обновите yt-dlp: brew upgrade yt-dlp"
+        }
+        if lower.contains("confirm you") && lower.contains("not a bot") || lower.contains("not a bot") {
+            return "YouTube требует подтвердить, что запрос сделан не ботом. Обновите yt-dlp (brew upgrade yt-dlp) или попробуйте позже"
+        }
+        if lower.contains("private video") || lower.contains("this video is private") {
+            return "Видео недоступно: это приватный ролик"
+        }
+        if lower.contains("age") && (lower.contains("restrict") || lower.contains("confirm your age") || lower.contains("inappropriate")) {
+            return "Видео имеет возрастное ограничение и недоступно без входа в аккаунт"
+        }
+        if lower.contains("not available in your country") || lower.contains("geo restrict") || lower.contains("blocked it in your country") {
+            return "Видео недоступно в вашем регионе"
+        }
+        if lower.contains("members-only") || lower.contains("join this channel") {
+            return "Видео доступно только участникам канала"
+        }
+        if lower.contains("video unavailable") || lower.contains("video is not available")
+            || lower.contains("has been removed") || lower.contains("account associated with this video has been terminated")
+            || lower.contains("this video has been removed") {
+            return "Видео недоступно: удалено, скрыто или ограничено на источнике"
+        }
+        if lower.contains("http error 403") || lower.contains("403: forbidden") {
+            return "Источник отклонил доступ (HTTP 403). Обновите yt-dlp: brew upgrade yt-dlp"
+        }
+        if lower.contains("http error 429") || lower.contains("too many requests") {
+            return "Источник временно ограничил запросы (HTTP 429). Попробуйте позже"
+        }
+        if lower.contains("unsupported url") {
+            return "Ссылка не поддерживается загрузчиком потоков"
+        }
+        return String(raw.prefix(280))
     }
 }
