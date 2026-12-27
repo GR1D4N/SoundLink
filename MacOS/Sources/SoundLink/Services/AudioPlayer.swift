@@ -48,6 +48,9 @@ final class AudioPlayer {
     @ObservationIgnored private var lastNonZeroVolume: Double = 0.8
     /// Set once the current item has finished so end-of-stream ticks/notifications are handled once.
     @ObservationIgnored private var didFinishCurrent = false
+    /// Called when the user starts playback from the *local library* while a
+    /// room owns the player, so the room layer can detach itself.
+    @ObservationIgnored var onLocalUserPlay: (() -> Void)?
     /// Called when a local track cannot be found on disk so the library can drop the broken link.
     @ObservationIgnored var onBrokenLocalTrack: ((Track) -> Void)?
     /// Track whose stream URL is being refreshed by re-resolving it (YouTube/VK expired URLs).
@@ -55,6 +58,24 @@ final class AudioPlayer {
     @ObservationIgnored private var streamRetryAttempts: Int = 0
     /// Playback position to restore once a freshly resolved stream becomes ready.
     @ObservationIgnored private var resumeAfterReload: Double?
+
+    // MARK: Room mode
+    //
+    // While attached to a SoundLink server room, the *server* transport is the
+    // authority: user controls are forwarded as room commands instead of
+    // mutating local playback, and the internal `*FromRoom`/sync methods apply
+    // server state without re-entering the command path.
+
+    enum RoomCommand {
+        case toggle, pause, resume, next, previous, seek(Double), toggleRepeat
+    }
+
+    /// Set while a room is active: user-initiated controls route here.
+    @ObservationIgnored var roomCommandHandler: ((RoomCommand) -> Void)?
+    /// Resolves the server-proxied (ticketed) URL for room tracks; returns nil
+    /// for tracks the room layer does not own.
+    @ObservationIgnored var roomStreamResolver: ((Track) async throws -> URL?)?
+    private(set) var isRoomMode = false
 
     init() {
         let saved = UserDefaults.standard.object(forKey: "volume") as? Double ?? 0.8
@@ -72,6 +93,11 @@ final class AudioPlayer {
     // MARK: - Public controls
 
     func play(track: Track, queue: [Track]) {
+        // Starting a library track detaches the room projection (the room
+        // itself stays joined in the sidebar; its clock freezes server-side).
+        if isRoomMode {
+            onLocalUserPlay?()
+        }
         streamRetryTrackID = nil
         streamRetryAttempts = 0
         resumeAfterReload = nil
@@ -103,36 +129,29 @@ final class AudioPlayer {
     }
 
     func togglePlayPause() {
+        if isRoomMode, let roomCommandHandler {
+            roomCommandHandler(.toggle)
+            return
+        }
         guard currentTrack != nil || !queue.isEmpty else { return }
         if isLoading { return }
         if isPlaying { pause() } else { resume() }
     }
 
     func pause() {
-        player.pause()
-        isPlaying = false
-        updateNowPlaying()
+        if isRoomMode, let roomCommandHandler {
+            roomCommandHandler(.pause)
+            return
+        }
+        pauseLocal()
     }
 
     func resume() {
-        if currentTrack == nil, !queue.isEmpty {
-            loadCurrent(autoPlay: true)
+        if isRoomMode, let roomCommandHandler {
+            roomCommandHandler(.resume)
             return
         }
-        guard currentTrack != nil else { return }
-        if player.currentItem == nil || player.currentItem?.status == .failed {
-            streamRetryTrackID = nil
-            streamRetryAttempts = 0
-            loadCurrent(autoPlay: true)
-            return
-        }
-        // Restart if the track has ended.
-        if duration > 0, currentTime >= duration - 0.5 {
-            seek(to: 0)
-        }
-        player.play()
-        isPlaying = true
-        updateNowPlaying()
+        resumeLocal(restartIfNeeded: true)
     }
 
     func stop() {
@@ -157,6 +176,10 @@ final class AudioPlayer {
     }
 
     func next() {
+        if isRoomMode, let roomCommandHandler {
+            roomCommandHandler(.next)
+            return
+        }
         guard !queue.isEmpty else { return }
         if queueIndex + 1 < queue.count {
             queueIndex += 1
@@ -167,6 +190,10 @@ final class AudioPlayer {
     }
 
     func previous() {
+        if isRoomMode, let roomCommandHandler {
+            roomCommandHandler(.previous)
+            return
+        }
         guard !queue.isEmpty else { return }
         if currentTime > 3.0 {
             seek(to: 0)
@@ -181,13 +208,11 @@ final class AudioPlayer {
     }
 
     func seek(to seconds: Double) {
-        guard currentTrack != nil, seconds.isFinite else { return }
-        let upper = duration > 0 ? duration : max(seconds, 0)
-        let clamped = min(max(seconds, 0), upper)
-        currentTime = clamped
-        let time = CMTime(seconds: clamped, preferredTimescale: 600)
-        player.seek(to: time, toleranceBefore: .zero, toleranceAfter: .zero)
-        updateNowPlaying()
+        if isRoomMode, let roomCommandHandler {
+            roomCommandHandler(.seek(seconds))
+            return
+        }
+        seekLocal(to: seconds)
     }
 
     /// Keeps the active queue/current item in sync when title or artist is edited in the library.
@@ -201,6 +226,10 @@ final class AudioPlayer {
     }
 
     func toggleRepeat() {
+        if isRoomMode, let roomCommandHandler {
+            roomCommandHandler(.toggleRepeat)
+            return
+        }
         isRepeatEnabled.toggle()
     }
 
@@ -212,6 +241,107 @@ final class AudioPlayer {
         } else {
             volume = min(max(lastNonZeroVolume, 0.05), 1)
         }
+    }
+
+    // MARK: - Room synchronization (server-authoritative projection)
+
+    /// Enables room mode; controls route through `roomCommandHandler`.
+    func enterRoomMode() {
+        isRoomMode = true
+    }
+
+    /// Leaves room mode and clears playback (the room's audio must stop with it).
+    func exitRoomMode() {
+        isRoomMode = false
+        streamRetryTrackID = nil
+        streamRetryAttempts = 0
+        stop()
+        queue = []
+        queueIndex = 0
+    }
+
+    /// Loads a room track at the server transport position without sending a
+    /// command back to the server.
+    func playRoomTrack(_ track: Track, queue: [Track], position: Double, autoPlay: Bool) {
+        streamRetryTrackID = nil
+        streamRetryAttempts = 0
+        resumeAfterReload = nil
+        self.queue = queue.isEmpty ? [track] : queue
+        if let idx = self.queue.firstIndex(where: { $0.id == track.id }) {
+            queueIndex = idx
+        } else {
+            self.queue = [track]
+            queueIndex = 0
+        }
+        let target = position.isFinite && position >= 0 ? position : 0
+        loadCurrent(autoPlay: autoPlay, resumeAt: target > 0 ? target : nil)
+    }
+
+    /// Mirrors the server queue into the local queue (order + membership)
+    /// without touching playback.
+    func syncRoomQueue(_ tracks: [Track]) {
+        let currentID = currentTrack?.id
+        queue = tracks
+        if let currentID, let idx = tracks.firstIndex(where: { $0.id == currentID }) {
+            queueIndex = idx
+        } else if !tracks.indices.contains(queueIndex) {
+            queueIndex = min(queueIndex, max(tracks.count - 1, 0))
+        }
+    }
+
+    /// Sets the repeat flag from server state (no command round-trip).
+    func setRepeatSilently(_ enabled: Bool) {
+        isRepeatEnabled = enabled
+    }
+
+    func resumeFromRoom() {
+        resumeLocal(restartIfNeeded: false)
+    }
+
+    func pauseFromRoom() {
+        pauseLocal()
+    }
+
+    /// Applies a server position without echoing a command back.
+    func syncPosition(_ seconds: Double) {
+        seekLocal(to: seconds)
+    }
+
+    private func pauseLocal() {
+        player.pause()
+        isPlaying = false
+        updateNowPlaying()
+    }
+
+    private func resumeLocal(restartIfNeeded: Bool) {
+        if currentTrack == nil, !queue.isEmpty {
+            loadCurrent(autoPlay: true)
+            return
+        }
+        guard currentTrack != nil else { return }
+        if restartIfNeeded, player.currentItem == nil || player.currentItem?.status == .failed {
+            streamRetryTrackID = nil
+            streamRetryAttempts = 0
+            loadCurrent(autoPlay: true)
+            return
+        }
+        // Restart if the track has ended.
+        if duration > 0, currentTime >= duration - 0.5 {
+            seekLocal(to: 0)
+        }
+        player.play()
+        isPlaying = true
+        updateNowPlaying()
+    }
+
+    private func seekLocal(to seconds: Double) {
+        guard currentTrack != nil, seconds.isFinite else { return }
+        let upper = duration > 0 ? duration : max(seconds, 0)
+        let clamped = min(max(seconds, 0), upper)
+        currentTime = clamped
+        let time = CMTime(seconds: clamped, preferredTimescale: 600)
+        player.seek(to: time, toleranceBefore: .zero, toleranceAfter: .zero)
+        updateNowPlaying()
     }
 
     // MARK: - Loading
@@ -295,6 +425,11 @@ final class AudioPlayer {
     }
 
     private func resolveURL(for track: Track) async throws -> URL {
+        // Room tracks always stream through the server's ticketed proxy; the
+        // resolver returns nil for library tracks.
+        if let roomStreamResolver, let roomURL = try await roomStreamResolver(track) {
+            return roomURL
+        }
         if track.isDirect {
             let raw: String = track.streamURL ?? track.sourceURL
             if let url = URL(string: raw) { return url }
@@ -470,6 +605,14 @@ final class AudioPlayer {
         resumeAfterReload = nil
 
         // Auto-skip: a playback error moves on to the next queue item instead of stopping.
+        // In a room the server transport keeps its own clock; a client-local load
+        // error must not skip the track for everyone — show the error and let the
+        // room advance (or the user choose next).
+        if isRoomMode {
+            errorMessage = message
+            updateNowPlaying()
+            return
+        }
         if queueIndex + 1 < queue.count {
             let skippedTitle = failedTrack?.displayTitle ?? "трек"
             queueIndex += 1
@@ -520,6 +663,10 @@ final class AudioPlayer {
     private func finishCurrentTrack() {
         guard !didFinishCurrent else { return }
         didFinishCurrent = true
+
+        // In a room the server transport owns track advancement: the room's
+        // tick moves everyone on; locally we just hold until the state arrives.
+        if isRoomMode { return }
 
         if isRepeatEnabled {
             currentTime = 0

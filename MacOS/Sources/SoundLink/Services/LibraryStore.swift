@@ -37,12 +37,16 @@ final class LibraryStore {
     var selectedPlaylistID: UUID? {
         didSet {
             if oldValue != selectedPlaylistID {
+                selectedRoomID = nil
                 clearSelection()
                 clearPlaylistSelection()
                 invalidateViewCache()
             }
         }
     }
+    /// The room currently open in the content area. Mutually exclusive with the
+    /// playlist selection (`selectedPlaylistID`); nil shows the library.
+    var selectedRoomID: String?
     var searchText: String = "" {
         didSet {
             guard oldValue != searchText else { return }
@@ -696,6 +700,71 @@ final class LibraryStore {
         }
     }
 
+    // MARK: - Import from a room
+
+    /// Adds tracks mirrored from a room queue to the library using the standard
+    /// import rules: dedupe by canonical link, refresh missing metadata, toast,
+    /// then open the usual "add to playlist" picker. Server-side uploads have no
+    /// local audio and are skipped.
+    @discardableResult
+    func addRoomTracksToLibrary(_ tracks: [Track]) -> [UUID] {
+        guard !tracks.isEmpty else { return [] }
+        var ids: [UUID] = []
+        var seen = Set<UUID>()
+        var skipped = 0
+        var newCount = 0
+        for track in tracks {
+            guard let extracted = LibraryStore.roomTrackExtract(track) else {
+                skipped += 1
+                continue
+            }
+            let (added, isNew) = addExtractedTrack(extracted)
+            if isNew { newCount += 1 }
+            if seen.insert(added.id).inserted { ids.append(added.id) }
+        }
+        guard !ids.isEmpty else {
+            showToast("Загруженные в комнату файлы нельзя добавить в библиотеку", error: true)
+            return []
+        }
+        save()
+        flushPendingSave()
+
+        let skippedNote = skipped > 0 ? ", пропущено загрузок: \(skipped)" : ""
+        if ids.count == 1, let only = ids.first, let track = self.track(with: only) {
+            if newCount == 0 {
+                showToast("Этот трек уже есть в библиотеке\(skippedNote)")
+            } else {
+                showToast("Добавлено: \(track.displayTitle)\(skippedNote)")
+            }
+        } else if newCount == 0 {
+            showToast("Эти треки уже есть в библиотеке\(skippedNote)")
+        } else {
+            showToast("Добавлено: \(ids.count) \(tracksWord(ids.count))\(skippedNote)")
+        }
+        presentPlaylistPicker(for: ids)
+        return ids
+    }
+
+    /// Room rows share the Track schema; only relative server paths (uploads)
+    /// cannot be played locally, so they never reach the library.
+    private static func roomTrackExtract(_ track: Track) -> ExtractedTrack? {
+        let link = track.sourceURL.trimmed
+        guard !link.isEmpty, link.contains("://") else { return nil }
+        if let source = track.source, source.caseInsensitiveCompare("Upload") == .orderedSame {
+            return nil
+        }
+        return ExtractedTrack(
+            title: track.title,
+            artist: track.artist,
+            duration: track.duration,
+            sourceURL: link,
+            streamURL: track.streamURL,
+            thumbnailURL: track.thumbnailURL,
+            source: track.source,
+            isDirect: track.isDirect
+        )
+    }
+
     /// Returns the standardized URL when it points at an existing local directory.
     nonisolated static func existingDirectory(_ url: URL) -> URL? {
         guard url.isFileURL else { return nil }
@@ -1277,7 +1346,8 @@ final class LibraryStore {
             }
         }
 
-        if let created { selectedPlaylistID = created.id }
+        // A picker opened from a room keeps the room open after adding.
+        if let created, selectedRoomID == nil { selectedPlaylistID = created.id }
         save()
 
         if let created {
@@ -1329,9 +1399,22 @@ final class LibraryStore {
         if toggleSelection {
             togglePlaylistSelection(id)
         } else {
+            selectedRoomID = nil
             clearPlaylistSelection()
             selectedPlaylistID = id
         }
+    }
+
+    /// Opens (or closes) the room panel; exclusive with playlist views.
+    func openRoom(_ id: String?) {
+        if id != nil {
+            clearSelection()
+            clearPlaylistSelection()
+            // Setting the playlist selection first: its didSet clears any room.
+            if selectedPlaylistID != nil { selectedPlaylistID = nil }
+        }
+        selectedRoomID = id
+        invalidateViewCache()
     }
 
     func togglePlaylistSelection(_ id: UUID) {

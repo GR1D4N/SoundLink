@@ -1,5 +1,14 @@
-.build/
-dist/
-Resources/AppIcon.iconset/
+# OS / editor
 .DS_Store
 *.xcuserstate
+
+# macOS client (SwiftPM)
+MacOS/.build/
+MacOS/dist/
+MacOS/Resources/AppIcon.iconset/
+
+# server (Go)
+Server/bin/
+Server/data/
+Server/.env
+Server/cover.out

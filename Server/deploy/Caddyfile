@@ -1,0 +1,43 @@
+# Replace the site address with your domain before `docker compose up`.
+# SL_DOMAIN is injected by the deploy script into Caddy's env; Caddy reads it
+# via {$SL_DOMAIN}.
+{
+	admin off
+}
+
+{$SL_DOMAIN} {
+	encode zstd gzip
+
+	# Long-running WebSocket + streaming: disable request timeouts, keep them
+	# streaming without buffering.
+	request_body {
+		max_size 256MB
+	}
+
+	handle /api/v1/rooms/*/ws {
+		reverse_proxy server:8090 {
+			transport http {
+				read_timeout 0
+			}
+		}
+	}
+
+	handle /stream/* {
+		reverse_proxy server:8090 {
+			transport http {
+				read_timeout 0
+			}
+		}
+	}
+
+	handle {
+		reverse_proxy server:8090 {
+			header_up X-Forwarded-Proto https
+		}
+	}
+
+	log {
+		output stdout
+		format console
+	}
+}

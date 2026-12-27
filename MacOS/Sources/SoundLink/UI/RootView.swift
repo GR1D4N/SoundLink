@@ -5,6 +5,7 @@ import UniformTypeIdentifiers
 struct RootView: View {
     @Environment(LibraryStore.self) private var store
     @Environment(AudioPlayer.self) private var player
+    @Environment(RoomsStore.self) private var rooms
     @State private var didRunDevHooks = false
     @State private var isDropTargeted = false
 
@@ -94,15 +95,25 @@ struct RootView: View {
             store.showToast(message, error: true)
             player.errorMessage = nil
         }
+        .onChange(of: rooms.lastError) { _, newValue in
+            guard let message = newValue else { return }
+            rooms.lastError = nil
+            store.showToast(message, error: true)
+        }
         .preferredColorScheme(.dark)
         .allowsHitTesting(store.isLibraryLoaded)
         .onAppear { [weak player] in
             let currentStore = store
-            player?.onBrokenLocalTrack = { [weak currentStore] track in
-                _ = currentStore?.removeBrokenLocalTrack(track.id)
+            if let player {
+                player.onBrokenLocalTrack = { [weak currentStore] track in
+                    _ = currentStore?.removeBrokenLocalTrack(track.id)
+                }
             }
             store.onTracksRemoved = { [weak player] ids in
                 player?.forgetCachedStreamURLs(for: ids)
+            }
+            if let player {
+                rooms.attach(player: player)
             }
             runDevHooksIfNeeded()
         }
@@ -155,7 +166,7 @@ struct RootView: View {
         let autoplay = env["LINKPLAY_AUTOPLAY"] == "1"
         let quit = env["LINKPLAY_SNAPSHOT_QUIT"] != nil
 
-        guard snapshotPath != nil || !testLinks.isEmpty else { return }
+        guard snapshotPath != nil || !testLinks.isEmpty || env["SOUNDLINK_ROOM_URL"] != nil else { return }
 
         let snapshotDelay = Double(env["LINKPLAY_SNAPSHOT_DELAY"] ?? "2.5") ?? 2.5
         let exportDelay = Double(env["LINKPLAY_EXPORT_DELAY"] ?? "3.0") ?? 3.0
@@ -164,6 +175,14 @@ struct RootView: View {
 
         Task { [store, player] in
             await store.waitUntilLoaded()
+            if let raw = env["SOUNDLINK_ROOM_URL"], let link = RoomLink.parse(raw) {
+                let rooms = self.rooms
+                Task { @MainActor in
+                    if let room = try? await rooms.join(link: link) {
+                        store.openRoom(room.id)
+                    }
+                }
+            }
             for link in testLinks {
                 await store.importLink(link)
             }

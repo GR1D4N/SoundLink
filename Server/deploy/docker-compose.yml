@@ -1,0 +1,49 @@
+# SoundLink production stack: Caddy terminates TLS (automatic Let's Encrypt)
+# and reverse-proxies REST, WebSocket and the audio stream to the Go server.
+#
+# The compose network keeps the server HTTP-only inside the container; TLS is
+# at the edge. For host TLS instead, run the server image with SL_TLS_MODE=acme.
+services:
+  server:
+    build: ..
+    image: soundlink/server:latest
+    restart: unless-stopped
+    environment:
+      SL_ADDR: ":8090"
+      SL_DATA_DIR: /data
+      SL_TLS_MODE: "off"            # TLS terminates at Caddy
+      SL_BASE_URL: https://${SL_DOMAIN}
+      SL_IDLE_TTL: 10m
+      SL_TICKET_TTL: 15m
+      SL_MAX_UPLOAD_MB: 100
+      SL_CREATE_PER_HOUR: 12
+    volumes:
+      - soundlink-data:/data
+    networks: [soundlink]
+    healthcheck:
+      test: ["CMD", "wget", "-qO-", "http://127.0.0.1:8090/healthz"]
+      interval: 30s
+      timeout: 5s
+
+  caddy:
+    image: caddy:2-alpine
+    restart: unless-stopped
+    environment:
+      SL_DOMAIN: ${SL_DOMAIN}
+    ports:
+      - "80:80"
+      - "443:443"
+    volumes:
+      - ./Caddyfile:/etc/caddy/Caddyfile:ro
+      - caddy-data:/data
+      - caddy-config:/config
+    networks: [soundlink]
+
+volumes:
+  soundlink-data:
+  caddy-data:
+  caddy-config:
+
+networks:
+  soundlink:
+    driver: bridge

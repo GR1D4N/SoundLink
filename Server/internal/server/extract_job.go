@@ -1,0 +1,91 @@
+package server
+
+import (
+	"context"
+	"errors"
+	"fmt"
+	"log"
+	"strings"
+	"time"
+
+	"soundlink/server/internal/extract"
+	"soundlink/server/internal/room"
+)
+
+// extractInBackground parses a remote source without blocking the HTTP/WS
+// caller. Results land in the room through the normal mutation hooks (queue/
+// state broadcast); failures are pushed as `error` messages to room listeners.
+func (s *Server) extractInBackground(rm *room.Room, rawURL string) {
+	go func() {
+		ctx, cancel := context.WithTimeout(context.Background(), 90*time.Second)
+		defer cancel()
+		res, err := s.ex.Extract(ctx, rawURL)
+		if err != nil {
+			log.Printf("extract %s (%s): %v", rm.ID(), shortenURL(rawURL), err)
+			s.hub.push(rm.ID(), map[string]any{
+				"type":    "error",
+				"code":    "extract_failed",
+				"message": extractUserMessage(err),
+				"input":   shortenURL(rawURL),
+			})
+			return
+		}
+		for id, st := range res.Streams {
+			if len(id) == 36 { // server-minted UUIDs only
+				rm.SetResolved(id, st)
+			}
+		}
+		rm.AddTracks(res.Tracks, true)
+	}()
+}
+
+// extractUserMessage maps extractor errors to short user-facing Russian text.
+func extractUserMessage(err error) string {
+	switch {
+	case errors.Is(err, extract.ErrToolMissing):
+		return "На сервере не установлен yt-dlp — этот источник недоступен"
+	case errors.Is(err, extract.ErrNothingFound):
+		if detail := errorDetail(err, extract.ErrNothingFound); detail != "" {
+			return "В источнике не найдено аудио: " + detail
+		}
+		return "В ссылке не найдено аудио"
+	case errors.Is(err, extract.ErrInvalidURL):
+		return "Не удалось распознать ссылку"
+	case errors.Is(err, extract.ErrTooLarge):
+		return "Ответ источника слишком большой"
+	case errors.Is(err, extract.ErrToolFailed):
+		detail := errorDetail(err, extract.ErrToolFailed)
+		if detail == "" {
+			detail = err.Error()
+		}
+		return "Сервер не смог обработать источник: " + detail
+	case errors.Is(err, extract.ErrUnsupported):
+		return strings.TrimPrefix(err.Error(), "unsupported media format: ")
+	default:
+		return "Не удалось обработать источник"
+	}
+}
+
+// errorDetail returns the text that follows the sentinel in a wrapped error
+// ("" for the bare sentinel).
+func errorDetail(err error, sentinel error) string {
+	text := err.Error()
+	prefix := sentinel.Error()
+	if !strings.HasPrefix(text, prefix) {
+		return ""
+	}
+	detail := strings.TrimSpace(strings.TrimPrefix(text, prefix))
+	detail = strings.TrimSpace(strings.TrimPrefix(detail, ":"))
+	if detail == prefix {
+		return ""
+	}
+	return detail
+}
+
+func shortenURL(raw string) string {
+	if len([]rune(raw)) <= 80 {
+		return raw
+	}
+	rs := []rune(raw)
+	return fmt.Sprintf("%s…", string(rs[:77]))
+}

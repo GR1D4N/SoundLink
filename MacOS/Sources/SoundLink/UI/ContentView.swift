@@ -5,12 +5,26 @@ import UniformTypeIdentifiers
 struct ContentView: View {
     @Environment(LibraryStore.self) private var store
     @Environment(AudioPlayer.self) private var player
+    @Environment(RoomsStore.self) private var rooms
     @State private var promptCameFromSelection = false
     @State private var keyMonitor: Any?
 
     private var selectionCount: Int { store.selectedTrackIDs.count }
 
     var body: some View {
+        Group {
+            if store.selectedRoomID != nil {
+                RoomView()
+            } else {
+                libraryView
+            }
+        }
+        .onAppear { installKeyMonitor() }
+        .onDisappear { removeKeyMonitor() }
+    }
+
+    @ViewBuilder
+    private var libraryView: some View {
         @Bindable var store = store
         let view = store.trackListView
         let tracks = view.tracks
@@ -76,8 +90,6 @@ struct ContentView: View {
                     .presentationBackground(Color.black)
             }
         }
-        .onAppear { installKeyMonitor() }
-        .onDisappear { removeKeyMonitor() }
     }
 
     private func header(tracks: [Track], totalDuration: Double) -> some View {
@@ -219,6 +231,7 @@ struct ContentView: View {
         guard keyMonitor == nil else { return }
         let store = store
         let player = player
+        let rooms = rooms
         keyMonitor = NSEvent.addLocalMonitorForEvents(matching: .keyDown) { event in
             // Let text fields, sheets, alerts and menus handle their own keys.
             guard let window = event.window,
@@ -229,16 +242,19 @@ struct ContentView: View {
 
             switch event.keyCode {
             case 51, 117: // Delete / Backspace and Forward Delete
-                guard !store.selectedTrackIDs.isEmpty else { return event }
+                // Rooms remove tracks through the server, so only the library reacts.
+                guard store.selectedRoomID == nil, !store.selectedTrackIDs.isEmpty else { return event }
                 Task { @MainActor in
                     Self.deleteSelectedTracks(store: store, player: player)
                 }
                 return nil
             case 53: // Esc
-                guard !store.selectedTrackIDs.isEmpty || !store.selectedPlaylistIDs.isEmpty else { return event }
+                let hasLibrarySelection = !store.selectedTrackIDs.isEmpty || !store.selectedPlaylistIDs.isEmpty
+                guard hasLibrarySelection || !rooms.selectedTrackIDs.isEmpty else { return event }
                 Task { @MainActor in
                     store.clearSelection()
                     store.clearPlaylistSelection()
+                    rooms.clearSelection()
                 }
                 return nil
             default:

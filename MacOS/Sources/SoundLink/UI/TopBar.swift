@@ -3,6 +3,7 @@ import AppKit
 
 struct TopBar: View {
     @Environment(LibraryStore.self) private var store
+    @Environment(RoomsStore.self) private var rooms
     @FocusState private var linkFocused: Bool
 
     private var canSubmit: Bool {
@@ -130,6 +131,17 @@ struct TopBar: View {
         store.linkInput = ""
         Task {
             for item in items {
+                // A room invite link joins the room instead of importing it as tracks.
+                if let link = RoomLink.parse(item), !link.serverURL.isEmpty {
+                    do {
+                        let room = try await rooms.join(link: link)
+                        store.openRoom(room.id)
+                        store.showToast("Комната «\(room.name)» подключена")
+                    } catch {
+                        store.showToast(error.localizedDescription, error: true)
+                    }
+                    continue
+                }
                 await store.importLink(item)
             }
         }

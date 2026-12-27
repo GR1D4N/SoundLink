@@ -2,6 +2,15 @@ import SwiftUI
 
 struct PlayerBar: View {
     @Environment(AudioPlayer.self) private var player
+    @Environment(RoomsStore.self) private var rooms
+
+    /// Listener-only room: the bottom panel keeps just the track timer, the
+    /// local volume slider and the local mute toggle. Everything that would
+    /// send a command to the server (play/pause, next/prev, seek, repeat) is
+    /// hidden. Mute/volume never leave the machine.
+    private var isRoomLocked: Bool {
+        rooms.activeRoomID != nil && !rooms.canControl
+    }
 
     var body: some View {
         @Bindable var player = player
@@ -13,8 +22,12 @@ struct PlayerBar: View {
             Spacer(minLength: 0)
 
             VStack(spacing: 4) {
-                controlsRow
-                PlayerProgressRow()
+                if isRoomLocked {
+                    LockedProgressRow()
+                } else {
+                    controlsRow
+                    PlayerProgressRow()
+                }
             }
             .frame(maxWidth: 520)
 
@@ -39,20 +52,21 @@ struct PlayerBar: View {
                         .font(.system(size: 13, weight: .semibold))
                         .foregroundStyle(Theme.text)
                         .lineLimit(1)
-                    Text(track.displayArtist)
-                        .font(.system(size: 12))
-                        .foregroundStyle(Theme.textSecondary)
-                        .lineLimit(1)
-                }
-                if let label = track.sourceLabel {
-                    Text(label)
-                        .font(.system(size: 10, weight: .semibold))
-                        .foregroundStyle(Theme.text.opacity(0.78))
-                        .padding(.horizontal, 8)
-                        .padding(.vertical, 4)
-                        .background(Capsule().fill(Color.white.opacity(0.085)))
-                        .overlay(Capsule().strokeBorder(Color.white.opacity(0.13), lineWidth: 0.6))
-                        .fixedSize()
+                    HStack(spacing: 8) {
+                        Text(track.displayArtist)
+                            .font(.system(size: 12))
+                            .foregroundStyle(Theme.textSecondary)
+                            .lineLimit(1)
+                        if let label = track.sourceLabel {
+                            // Plain text in the artist style, aligned with the track card —
+                            // no capsule background.
+                            Text(label)
+                                .font(.system(size: 12))
+                                .foregroundStyle(Theme.textSecondary)
+                                .lineLimit(1)
+                                .fixedSize()
+                        }
+                    }
                 }
             } else {
                 RoundedRectangle(cornerRadius: 10, style: .continuous)
@@ -167,6 +181,8 @@ struct PlayerBar: View {
     private var volumeControl: some View {
         @Bindable var player = player
         return HStack(spacing: 7) {
+            // Volume and mute are local-only and never reach the room server,
+            // so they stay available even for listener-only rooms.
             Button {
                 player.toggleMute()
             } label: {
@@ -190,6 +206,44 @@ struct PlayerBar: View {
         if player.volume <= 0.001 { return "speaker.slash.fill" }
         if player.volume < 0.5 { return "speaker.wave.1.fill" }
         return "speaker.wave.2.fill"
+    }
+}
+
+/// Read-only transport display for listener-only rooms: elapsed/total time plus
+/// a non-interactive progress fill. No seek, pause or skip can be triggered here.
+struct LockedProgressRow: View {
+    @Environment(AudioPlayer.self) private var player
+
+    private var fraction: Double {
+        guard player.duration > 0, player.currentTime.isFinite else { return 0 }
+        return min(max(player.currentTime / player.duration, 0), 1)
+    }
+
+    var body: some View {
+        HStack(spacing: 8) {
+            Text(TimeFormat.clock(player.currentTime))
+                .font(.system(size: 11, weight: .medium))
+                .monospacedDigit()
+                .foregroundStyle(Theme.textTertiary)
+                .frame(width: 40, alignment: .trailing)
+
+            GeometryReader { geo in
+                ZStack(alignment: .leading) {
+                    Capsule().fill(Color.white.opacity(0.12))
+                    Capsule()
+                        .fill(Theme.accent)
+                        .frame(width: geo.size.width * fraction)
+                }
+            }
+            .frame(height: 4)
+            .allowsHitTesting(false)
+
+            Text(TimeFormat.clock(player.duration))
+                .font(.system(size: 11, weight: .medium))
+                .monospacedDigit()
+                .foregroundStyle(Theme.textTertiary)
+                .frame(width: 40, alignment: .leading)
+        }
     }
 }
 

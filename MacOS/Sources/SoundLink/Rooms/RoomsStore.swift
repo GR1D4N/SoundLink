@@ -1,0 +1,1057 @@
+import Foundation
+import AppKit
+import Observation
+
+/// Connection state of the realtime channel to the active room.
+enum RoomConnection: String, Equatable, Sendable {
+    case offline
+    case connecting
+    case online
+}
+
+/// Errors surfaced to the room UI.
+enum RoomError: LocalizedError {
+    case invalidServer
+    case network(String)
+    case server(String)
+    case forbidden
+    case notFound
+    case tooLarge(String)
+    case ytDlpMissing
+
+    var errorDescription: String? {
+        switch self {
+        case .invalidServer:
+            return "Адрес сервера не похож на ссылку. Пример: https://soundlink.example.com"
+        case .network(let m): return "Сервер недоступен: \(m)"
+        case .server(let m): return m
+        case .forbidden: return "Недостаточно прав: комната управляется только хостом"
+        case .notFound: return "Комната не найдена или ссылка устарела"
+        case .tooLarge(let m): return m
+        case .ytDlpMissing: return "Сервер не может распознать эту ссылку"
+        }
+    }
+}
+
+/// Owns everything about ROOM'S: persisted rooms, REST calls to the server,
+/// the WebSocket transport, clock sync, and the bridge that drives AudioPlayer
+/// from the authoritative server transport.
+@MainActor
+@Observable
+final class RoomsStore {
+    // MARK: Observable state
+
+    private(set) var saved: [SavedRoom] = []
+    private(set) var activeRoomID: String?
+    private(set) var snapshot: RoomPublic?
+    private(set) var role = "guest"
+    private(set) var connection: RoomConnection = .offline
+    private(set) var listeners = 0
+    /// Tracks checked via their numbers in the room queue. Selection is local to
+    /// this client and never sent to the server.
+    private(set) var selectedTrackIDs: Set<UUID> = []
+    @ObservationIgnored private var selectionAnchorID: UUID?
+    /// True while a create/join/addLink round-trip is running.
+    var isBusy = false
+    /// Last non-fatal error for banners.
+    var lastError: String?
+
+    // MARK: Private
+
+    @ObservationIgnored private var session: URLSession!
+    @ObservationIgnored private var socket: RoomSocket?
+    @ObservationIgnored private var reconnectTask: Task<Void, Never>?
+    @ObservationIgnored private var pingTask: Task<Void, Never>?
+    @ObservationIgnored private var reconcileTask: Task<Void, Never>?
+    @ObservationIgnored private var tickets: [UUID: (url: URL, expiry: Date)] = [:]
+    /// Server time minus local time (seconds), maintained by ping/pong RTT.
+    @ObservationIgnored private(set) var clockOffset = 0.0
+    @ObservationIgnored private var pendingPongs: [Int64: Date] = [:]
+    @ObservationIgnored private var lastPongAt = Date.distantPast
+    @ObservationIgnored private var didNotifyUnavailable = false
+    /// A single WebSocket handshake attempt must finish within this window.
+    @ObservationIgnored private static let connectTimeout: TimeInterval = 10
+    /// Automatic reconnect attempts after a drop before the client gives up.
+    @ObservationIgnored private static let maxReconnectAttempts = 6
+    /// Total time budget for automatic reconnects (from the first failure).
+    @ObservationIgnored private static let reconnectWindow: TimeInterval = 120
+    /// A connected socket that has not answered a ping for this long is dead.
+    @ObservationIgnored private static let pingTimeout: TimeInterval = 60
+    @ObservationIgnored private var connectWatchdog: Task<Void, Never>?
+    @ObservationIgnored private var connectAttempt: UUID?
+    @ObservationIgnored private var reconnectAttempts = 0
+    @ObservationIgnored private var reconnectDeadline: Date?
+    @ObservationIgnored private weak var playerRef: AudioPlayer?
+    @ObservationIgnored private let defaults = UserDefaults.standard
+    @ObservationIgnored private static let serverFieldKey = "rooms.lastServerURL"
+
+    /// Remembered server address for the create dialog.
+    var lastServerURL: String {
+        get { defaults.string(forKey: Self.serverFieldKey) ?? "" }
+        set { defaults.set(newValue.trimmed, forKey: Self.serverFieldKey) }
+    }
+
+    private let roomsURL: URL
+    private let saveQueue = DispatchQueue(label: "soundlink.rooms.persist")
+
+    init() {
+        // Support-dir override is shared with the library (dev smoke tests).
+        roomsURL = AppPaths.supportDirectory.appendingPathComponent("rooms.json")
+        let cfg = URLSessionConfiguration.default
+        cfg.httpAdditionalHeaders = ["User-Agent": "SoundLink/macOS"]
+        cfg.timeoutIntervalForRequest = 20
+        cfg.timeoutIntervalForResource = 180
+        session = URLSession(configuration: cfg)
+        loadSaved()
+    }
+
+    // MARK: Derived state
+
+    var activeRoom: SavedRoom? {
+        guard let id = activeRoomID else { return nil }
+        return saved.first { $0.id == id }
+    }
+
+    var isHost: Bool { role == "host" }
+
+    var canControl: Bool {
+        guard let snap = snapshot else { return false }
+        return isHost || snap.collaborative
+    }
+
+    var roomTracks: [Track] { snapshot?.tracks ?? [] }
+
+    var queueTracks: [Track] {
+        guard let snap = snapshot else { return [] }
+        // Duplicate ids must not abort the app; last entry wins.
+        var byID: [String: Track] = [:]
+        for track in snap.tracks where byID[track.serverID] == nil {
+            byID[track.serverID] = track
+        }
+        return snap.queue.compactMap { byID[$0] }
+    }
+
+    var currentTrack: Track? {
+        guard let snap = snapshot, let id = snap.playback.trackID else { return nil }
+        return snap.tracks.first { $0.serverID == id }
+    }
+
+    /// Position on the server transport clock, in seconds.
+    var livePosition: Double {
+        guard let pb = snapshot?.playback else { return 0 }
+        guard pb.status == "playing" else { return pb.position }
+        let nowServer = Date().timeIntervalSince1970 * 1000 + clockOffset * 1000
+        let drift = max(0, (nowServer - Double(pb.updatedAtMs)) / 1000)
+        return pb.position + drift
+    }
+
+    // MARK: - Persistence of joined rooms
+
+    private func loadSaved() {
+        guard let data = try? Data(contentsOf: roomsURL),
+              let list = try? RoomJSON.decoder.decode([SavedRoom].self, from: data) else { return }
+        saved = list
+    }
+
+    private func persist() {
+        let list = saved
+        let encoder = RoomJSON.encoder
+        saveQueue.async { [roomsURL] in
+            guard let data = try? encoder.encode(list) else { return }
+            try? data.write(to: roomsURL, options: .atomic)
+        }
+    }
+
+    // MARK: - Connection lifecycle
+
+    /// Attaches to AudioPlayer. Called once at startup; safe to call again.
+    func attach(player: AudioPlayer) {
+        playerRef = player
+        player.roomStreamResolver = { [weak self] track in
+            try await self?.streamURL(for: track)
+        }
+        player.roomCommandHandler = { [weak self] command in
+            self?.handlePlayerCommand(command)
+        }
+        // Playing a library track locally detaches the room projection.
+        player.onLocalUserPlay = { [weak self] in
+            self?.deactivate()
+        }
+    }
+
+    /// Opens the room and starts realtime sync. `join` flag: room was created
+    /// elsewhere and has no host token here.
+    func activate(_ room: SavedRoom) {
+        activeRoomID = room.id
+        snapshot = nil
+        role = room.hostToken != nil ? "host" : "guest"
+        lastError = nil
+        didNotifyUnavailable = false
+        tickets.removeAll()
+        clearSelection()
+        resetConnectionRetry()
+        connectSocket()
+        startBackgroundTimers()
+    }
+
+    /// Manual reconnect (from the sidebar): resets the automatic-retry budget
+    /// and tries immediately.
+    func reconnect() {
+        guard activeRoomID != nil else { return }
+        resetConnectionRetry()
+        didNotifyUnavailable = false
+        connectSocket()
+    }
+
+    func deactivate() {
+        activeRoomID = nil
+        snapshot = nil
+        listeners = 0
+        connection = .offline
+        clearSelection()
+        socket?.finish()
+        socket = nil
+        connectAttempt = nil
+        resetConnectionRetry()
+        pingTask?.cancel()
+        reconcileTask?.cancel()
+        playerRef?.exitRoomMode()
+    }
+
+    func leaveActive() {
+        deactivate()
+    }
+
+    /// Removes a room from the sidebar; hosts also ask the server to delete it.
+    func forget(_ room: SavedRoom) {
+        if activeRoomID == room.id { deactivate() }
+        saved.removeAll { $0.id == room.id }
+        persist()
+        if let token = room.hostToken {
+            Task { [weak self] in
+                _ = try? await self?.requestJSON("DELETE", path: "/api/v1/rooms/\(room.id)", token: token)
+            }
+        }
+    }
+
+    // MARK: - Create / join
+
+    /// Normalizes whatever the user typed into a server base URL.
+    static func normalizeServer(_ raw: String) -> String? {
+        var text = raw.trimmed
+        guard !text.isEmpty else { return nil }
+        if !text.contains("://") {
+            // Bare host: use https except for obvious local dev endpoints.
+            let local = text.hasPrefix("localhost") || text.hasPrefix("127.") || text.hasPrefix("[::1]")
+            text = (local ? "http://" : "https://") + text
+        }
+        guard var comps = URLComponents(string: text), let host = comps.host, !host.isEmpty else { return nil }
+        if comps.scheme?.lowercased() == "ws" { comps.scheme = "http" }
+        if comps.scheme?.lowercased() == "wss" { comps.scheme = "https" }
+        guard comps.scheme == "http" || comps.scheme == "https" else { return nil }
+        // Only scheme://host[:port] — drop any pasted path.
+        return comps.scheme! + "://" + host + (comps.port.map { ":\($0)" } ?? "")
+    }
+
+    /// Creates a room on `serverRaw`. `sources` are link strings (remote pages,
+    /// configs) resolved *by the server*; `localTracks` are client-resolved
+    /// tracks whose remote links go through /tracks/add and whose audio files
+    /// are uploaded. Playback starts automatically when the room has tracks.
+    func createRoom(
+        serverRaw: String,
+        name: String,
+        collaborative: Bool,
+        sources: [String],
+        localTracks: [Track],
+        localFiles: [UUID: URL],
+        library: LibraryStore
+    ) async throws -> SavedRoom {
+        guard let server = Self.normalizeServer(serverRaw) else { throw RoomError.invalidServer }
+        isBusy = true
+        defer { isBusy = false }
+        lastServerURL = server
+
+        let created: [String: Any] = try await requestJSON("POST", path: "/api/v1/rooms", serverBase: server, token: nil, body: [
+            "name": name.trimmed.isEmpty ? "Комната" : name.trimmed,
+            "collaborative": collaborative,
+        ], timeout: 15)
+        guard let roomObj = created["room"] as? [String: Any],
+              let room = RoomJSON.decodeRoom(roomObj),
+              let hostToken = created["hostToken"] as? String,
+              let share = created["shareURL"] as? String else {
+            throw RoomError.server("Сервер вернул неожиданный ответ")
+        }
+        var savedRoom = SavedRoom(
+            id: room.id, name: room.name, serverURL: server, shareURL: share,
+            hostToken: hostToken, collaborative: room.collaborative, addedAt: Date(), lastJoinedAt: Date()
+        )
+
+        // Remote links: the server parses them (supports playlists/configs).
+        // Local paths are rejected — a room lives on the server and cannot read
+        // this machine's disk (local audio goes through library-playlist uploads).
+        for source in sources.map({ $0.trimmed }).filter({ !$0.isEmpty }) {
+            if Self.isLocalPath(source) {
+                lastError = "Локальные пути не поддерживаются в комнатах: «\(source.prefix(40))…»"
+                continue
+            }
+            do {
+                _ = try await requestJSON("POST", path: "/api/v1/rooms/\(room.id)/tracks/addURL", serverBase: server, token: hostToken, body: ["url": source])
+            } catch let error as RoomError {
+                // Keep the room usable; report the first failed source.
+                lastError = "Источник «\(source.prefix(40))…»: \(error.errorDescription ?? "ошибка")"
+            }
+        }
+
+        // Client-resolved tracks: uploads for local audio, /tracks/add for links.
+        var remoteSeeds: [Track] = []
+        for track in localTracks {
+            if let file = localFiles[track.id] {
+                _ = try? await upload(file: file, track: track, serverBase: server, roomID: room.id, token: hostToken)
+            } else {
+                remoteSeeds.append(track)
+            }
+        }
+        if !remoteSeeds.isEmpty {
+            let payload = try RoomJSON.encoder.encode(["tracks": remoteSeeds])
+            let obj = try JSONSerialization.jsonObject(with: payload) as? [String: Any] ?? [:]
+            _ = try await requestJSON("POST", path: "/api/v1/rooms/\(room.id)/tracks/add", serverBase: server, token: hostToken, body: obj)
+        }
+
+        // Start playing if anything landed in the queue.
+        if let state = try? await requestJSON("GET", path: "/api/v1/rooms/\(room.id)", serverBase: server, token: hostToken),
+           let roomMap = state["room"] as? [String: Any],
+           let queue = roomMap["queue"] as? [String], !queue.isEmpty {
+            _ = try? await requestJSON("POST", path: "/api/v1/rooms/\(room.id)/play", serverBase: server, token: hostToken, body: [:])
+        }
+        _ = library
+
+        if let idx = saved.firstIndex(where: { $0.id == room.id }) { saved[idx] = savedRoom } else { saved.append(savedRoom) }
+        savedRoom.lastJoinedAt = Date()
+        persist()
+        activate(savedRoom)
+        return savedRoom
+    }
+
+    /// Joins via an invite link (from the modal, top bar, drop or deep link).
+    func join(link: RoomLink, hostToken: String? = nil) async throws -> SavedRoom {
+        isBusy = true
+        defer { isBusy = false }
+        let token = link.guestToken ?? ""
+        guard !token.isEmpty else { throw RoomError.notFound }
+        let resp: [String: Any] = try await requestJSON("GET", path: "/api/v1/rooms/\(link.roomID)", serverBase: link.serverURL, token: token, timeout: 10)
+        guard let roomObj = resp["room"] as? [String: Any], let room = RoomJSON.decodeRoom(roomObj) else {
+            throw RoomError.server("Неожиданный ответ сервера")
+        }
+        let role = (resp["role"] as? String) ?? "guest"
+        var savedRoom = SavedRoom(
+            id: room.id, name: room.name, serverURL: link.serverURL,
+            shareURL: link.shareURL,
+            hostToken: role == "host" ? (hostToken ?? token) : nil,
+            collaborative: room.collaborative, addedAt: Date(), lastJoinedAt: Date()
+        )
+        if let idx = saved.firstIndex(where: { $0.id == room.id }) {
+            // Rejoin refreshes tokens/mode but keeps any host token we already stored.
+            if savedRoom.hostToken == nil { savedRoom.hostToken = saved[idx].hostToken }
+            savedRoom.name = saved[idx].name
+            saved[idx] = savedRoom
+        } else {
+            saved.append(savedRoom)
+        }
+        persist()
+        activate(savedRoom)
+        return savedRoom
+    }
+
+    // MARK: - User actions (room UI)
+
+    // MARK: Queue selection
+
+    /// Toggles selection of a queue row by its number. With `extendRange`
+    /// (Shift-click) the whole range from the last clicked row is selected.
+    func toggleSelection(of trackID: UUID, extendRange: Bool = false) {
+        let tracks = queueTracks
+        if extendRange, let anchor = selectionAnchorID,
+           let from = tracks.firstIndex(where: { $0.id == anchor }),
+           let to = tracks.firstIndex(where: { $0.id == trackID }) {
+            let range = from <= to ? from...to : to...from
+            selectedTrackIDs.formUnion(tracks[range].map(\.id))
+            return
+        }
+        if selectedTrackIDs.contains(trackID) {
+            selectedTrackIDs.remove(trackID)
+            if selectionAnchorID == trackID { selectionAnchorID = nil }
+        } else {
+            selectedTrackIDs.insert(trackID)
+            selectionAnchorID = trackID
+        }
+    }
+
+    func clearSelection() {
+        if !selectedTrackIDs.isEmpty { selectedTrackIDs.removeAll() }
+        selectionAnchorID = nil
+    }
+
+    /// Track IDs a row action applies to: the whole selection in queue order
+    /// when this row is part of it, otherwise just this row.
+    func actionTrackIDs(for trackID: UUID) -> [UUID] {
+        guard selectedTrackIDs.contains(trackID), selectedTrackIDs.count > 1 else { return [trackID] }
+        let ordered = queueTracks.map(\.id).filter { selectedTrackIDs.contains($0) }
+        return ordered.count > 1 ? ordered : [trackID]
+    }
+
+    /// Selected queue tracks in queue order.
+    func selectedTracksInQueue() -> [Track] {
+        queueTracks.filter { selectedTrackIDs.contains($0.id) }
+    }
+
+    /// Queue tracks for the given IDs, in queue order.
+    func tracks(withIDs ids: [UUID]) -> [Track] {
+        let wanted = Set(ids)
+        return queueTracks.filter { wanted.contains($0.id) }
+    }
+
+    /// Drops selected IDs that are no longer present in the shared queue.
+    private func pruneSelection() {
+        guard !selectedTrackIDs.isEmpty else { return }
+        let visible = Set(queueTracks.map(\.id))
+        let pruned = selectedTrackIDs.intersection(visible)
+        if pruned != selectedTrackIDs { selectedTrackIDs = pruned }
+        if let anchor = selectionAnchorID, !visible.contains(anchor) { selectionAnchorID = nil }
+    }
+
+    func playTrack(_ id: UUID) {
+        guard canControl else {
+            lastError = RoomError.forbidden.errorDescription
+            return
+        }
+        let sid = id.uuidString.lowercased()
+        send("play", args: ["trackID": sid])
+        // Optimistic projection: start the local item right away; the server
+        // broadcast will converge everyone else (and correct any drift).
+        // NOTE: read the snapshot into a local copy before writing — reading
+        // and writing the same stored property in one expression trips Swift's
+        // exclusivity checking (runtime abort).
+        guard var snap = snapshot, let track = snap.tracks.first(where: { $0.id == id }) else { return }
+        snap.playback = RoomPlayback(
+            trackID: sid, status: "playing", position: 0,
+            updatedAtMs: Int64(Date().timeIntervalSince1970 * 1000),
+            repeatOne: snap.playback.repeatOne
+        )
+        snapshot = snap
+        playerRef?.enterRoomMode()
+        playerRef?.playRoomTrack(track, queue: queueTracks, position: 0, autoPlay: true)
+    }
+
+    func togglePlayPause() {
+        guard canControl else {
+            lastError = RoomError.forbidden.errorDescription
+            return
+        }
+        let playing = snapshot?.playback.status == "playing"
+        send(playing ? "pause" : "resume", args: [:])
+        if let player = playerRef, player.currentTrack != nil {
+            if playing { player.pauseFromRoom(); snapshot?.playback.status = "paused" }
+            else { player.resumeFromRoom(); snapshot?.playback.status = "playing" }
+        }
+    }
+
+    func seek(_ seconds: Double) {
+        guard canControl else { return }
+        send("seek", args: ["position": seconds])
+        snapshot?.playback.position = seconds
+        snapshot?.playback.updatedAtMs = Int64(Date().timeIntervalSince1970 * 1000)
+        playerRef?.syncPosition(seconds)
+    }
+
+    func next() { send("next", args: [:]) }
+    func previous() { send("prev", args: [:]) }
+
+    /// Shuffles the shared queue on the server. The current track stays at the
+    /// front (if one is playing) and the rest is mixed; a stopped room starts
+    /// playing from the new first entry.
+    ///
+    /// The new order is applied locally right away (so the button always gives
+    /// feedback even if the realtime broadcast is late), then replaced with the
+    /// authoritative order from the server response. A failed request rolls the
+    /// optimistic order back.
+    func shuffle() {
+        guard canControl else {
+            lastError = RoomError.forbidden.errorDescription
+            return
+        }
+        guard let room = activeRoom,
+              var snap = snapshot,
+              snap.queue.count > 1 else { return }
+        let previousQueue = snap.queue
+        let previousPlayback = snap.playback
+
+        let mixed = Self.shuffledQueue(snap.queue, keepingCurrent: snap.playback.trackID)
+        snap.queue = mixed
+        snapshot = snap
+        playerRef?.syncRoomQueue(queueTracks)
+
+        Task { [weak self] in
+            guard let self else { return }
+            do {
+                let resp: [String: Any] = try await self.requestJSON(
+                    "POST",
+                    path: "/api/v1/rooms/\(room.id)/shuffle",
+                    token: room.tokenForControl,
+                    body: [:]
+                )
+                guard self.activeRoomID == room.id else { return }
+                if let queue = resp["queue"] as? [String] {
+                    self.snapshot?.queue = queue
+                    self.playerRef?.syncRoomQueue(self.queueTracks)
+                }
+                if let raw = resp["playback"] as? [String: Any],
+                   let data = try? JSONSerialization.data(withJSONObject: raw),
+                   let playback = try? RoomJSON.decoder.decode(RoomPlayback.self, from: data) {
+                    self.applyPlayback(playback, force: false)
+                }
+            } catch {
+                guard self.activeRoomID == room.id else { return }
+                self.snapshot?.queue = previousQueue
+                self.snapshot?.playback = previousPlayback
+                self.playerRef?.syncRoomQueue(self.queueTracks)
+                self.lastError = error.localizedDescription
+            }
+        }
+    }
+
+    /// Mixed order matching the server rule: the current track (when present)
+    /// stays first and the rest is shuffled. With just one other entry there is
+    /// nothing to mix (the server keeps the current track first as well).
+    private static func shuffledQueue(_ queue: [String], keepingCurrent current: String?) -> [String] {
+        guard queue.count > 1 else { return queue }
+        guard let current, queue.contains(current) else {
+            var mixed = queue.shuffled()
+            if mixed == queue, mixed.count > 1 {
+                mixed.swapAt(0, mixed.count - 1)
+            }
+            return mixed
+        }
+        var rest = queue.filter { $0 != current }
+        let originalRest = rest
+        rest.shuffle()
+        if rest == originalRest, rest.count > 1 {
+            rest.swapAt(0, rest.count - 1)
+        }
+        return [current] + rest
+    }
+
+    func toggleRepeat() {
+        guard canControl else { return }
+        guard let snap = snapshot else { return }
+        let enabled = !snap.playback.repeatOne
+        send("repeat", args: ["enabled": enabled])
+        snapshot?.playback.repeatOne = enabled
+        playerRef?.setRepeatSilently(enabled)
+    }
+
+    func addLink(_ raw: String) {
+        let text = raw.trimmed
+        guard !text.isEmpty, canControl, let room = activeRoom else { return }
+        if Self.isLocalPath(text) {
+            lastError = "Локальные пути в комнатах не поддерживаются — вставьте ссылку или конфиг .link"
+            return
+        }
+        isBusy = true
+        Task { [weak self] in
+            guard let self else { return }
+            defer { self.isBusy = false }
+            do {
+                if RoomLink.looksLikeRoomLink(text) {
+                    self.lastError = "Это ссылка на комнату — подключитесь к ней отдельно"
+                    return
+                }
+                _ = try await self.requestJSON("POST", path: "/api/v1/rooms/\(room.id)/tracks/addURL", token: room.tokenForControl, body: ["url": text])
+            } catch {
+                self.lastError = error.localizedDescription
+            }
+        }
+    }
+
+    /// True for inputs the server can never open: local files, folders and
+    /// `file://` links. Rooms only accept remote links and configs; local audio
+    /// reaches a room through the library playlists at creation (uploads).
+    static func isLocalPath(_ raw: String) -> Bool {
+        let text = raw.trimmed.trimmingCharacters(in: CharacterSet(charactersIn: "\"'"))
+        guard !text.isEmpty else { return false }
+        if text.lowercased().hasPrefix("file://") { return true }
+        if text.hasPrefix("/") || text == "~" || text.hasPrefix("~/")
+            || text.hasPrefix("./") || text.hasPrefix("../") {
+            return true
+        }
+        return false
+    }
+
+    func removeTrack(_ id: UUID) {
+        guard canControl, let room = activeRoom else { return }
+        Task { [weak self] in
+            _ = try? await self?.requestJSON("DELETE", path: "/api/v1/rooms/\(room.id)/tracks/\(id.uuidString.lowercased())", token: room.tokenForControl)
+        }
+    }
+
+    func copyInvite() {
+        guard let room = activeRoom else { return }
+        NSPasteboard.general.clearContents()
+        NSPasteboard.general.setString(room.shareURL, forType: .string)
+    }
+
+    // MARK: - AudioPlayer command routing
+
+    private func handlePlayerCommand(_ command: AudioPlayer.RoomCommand) {
+        guard canControl else {
+            if case .seek = command {} else { lastError = RoomError.forbidden.errorDescription }
+            return
+        }
+        switch command {
+        case .toggle: togglePlayPause()
+        case .pause: send("pause", args: [:])
+        case .resume: send("resume", args: [:])
+        case .next: next()
+        case .previous: previous()
+        case .seek(let s): seek(s)
+        case .toggleRepeat: toggleRepeat()
+        }
+    }
+
+    /// Commands also reach the server over the socket when online, else REST.
+    /// Every call is a playback mutation, so a listener-only room can never
+    /// send one (the server enforces the same rule independently).
+    private func send(_ name: String, args: [String: Any]) {
+        guard canControl else {
+            lastError = RoomError.forbidden.errorDescription
+            return
+        }
+        guard let room = activeRoom else { return }
+        if let socket, connection == .online {
+            socket.send(["type": "cmd", "ref": UUID().uuidString, "name": name, "args": args])
+            return
+        }
+        Task { [weak self] in
+            guard let self else { return }
+            let path: String
+            switch name {
+            case "addTracks": path = "/tracks/add"
+            default: path = "/\(name)"
+            }
+            do {
+                _ = try await self.requestJSON("POST", path: "/api/v1/rooms/\(room.id)" + path, token: room.tokenForControl, body: args)
+            } catch {
+                self.lastError = error.localizedDescription
+            }
+        }
+    }
+
+    // MARK: - Stream resolution (AVPlayer entry point)
+
+    /// Returns the server-proxied ticket URL for a room track, refreshing
+    /// short-lived tickets in the background. `nil` for non-room tracks.
+    func streamURL(for track: Track) async throws -> URL? {
+        guard let room = activeRoom, snapshot?.tracks.contains(where: { $0.id == track.id }) == true else { return nil }
+        let now = Date()
+        if let cached = tickets[track.id], cached.expiry > now.addingTimeInterval(30) {
+            return cached.url
+        }
+        let resp: [String: Any] = try await requestJSON(
+            "GET",
+            path: "/api/v1/rooms/\(room.id)/ticket?trackID=\(track.serverID)",
+            token: room.tokenForControl
+        )
+        guard let path = resp["url"] as? String, let expires = resp["expiresIn"] as? Double,
+              let absolute = URL(string: room.base + path) else { return nil }
+        tickets[track.id] = (absolute, now.addingTimeInterval(max(60, expires - 60)))
+        return absolute
+    }
+
+    // MARK: - Realtime socket
+
+    private func connectSocket() {
+        connectWatchdog?.cancel()
+        connectWatchdog = nil
+        socket?.finish()
+        guard let room = activeRoom else { return }
+        connection = .connecting
+        let sock = RoomSocket(room: room)
+        socket = sock
+        let attempt = UUID()
+        connectAttempt = attempt
+        sock.onMessage = { [weak self] message in
+            Task { @MainActor in self?.handle(message) }
+        }
+        sock.onStateChange = { [weak self, weak sock] state in
+            Task { @MainActor in
+                // Ignore late callbacks from a socket that was already replaced.
+                guard let self, let sock, self.socket === sock else { return }
+                self.socketStateChanged(state)
+            }
+        }
+        sock.start()
+
+        // URLSession's handshake timeout is not guaranteed to fire on every
+        // failure mode (a server can accept TCP and then stay silent), so the
+        // attempt gets its own watchdog.
+        connectWatchdog = Task { [weak self] in
+            try? await Task.sleep(nanoseconds: UInt64(Self.connectTimeout * 1_000_000_000))
+            guard !Task.isCancelled, let self,
+                  self.connectAttempt == attempt, self.socket === sock,
+                  self.connection != .online else { return }
+            self.connectWatchdog = nil
+            sock.finish()
+            self.socketStateChanged(.disconnected(reason: "Сервер комнаты не отвечает"))
+        }
+    }
+
+    private func socketStateChanged(_ state: RoomSocket.State) {
+        switch state {
+        case .connected:
+            connectWatchdog?.cancel()
+            connectWatchdog = nil
+            reconnectTask?.cancel()
+            reconnectTask = nil
+            reconnectAttempts = 0
+            reconnectDeadline = nil
+            pendingPongs.removeAll()
+            lastPongAt = Date()
+            connection = .online
+            lastError = nil
+        case .connecting:
+            connection = .connecting
+        case .disconnected(let reason):
+            connection = .offline
+            socket = nil
+            connectWatchdog?.cancel()
+            connectWatchdog = nil
+            if let reason, !didNotifyUnavailable {
+                didNotifyUnavailable = true
+                lastError = reason
+            }
+            scheduleReconnect()
+        }
+    }
+
+    /// Schedules one connection attempt at a time with exponential backoff and
+    /// jitter. The budget is bounded by both attempt count and total time, so an
+    /// offline or unreachable room cannot keep hammering the server forever in
+    /// the background. A manual reconnect resets the budget.
+    private func scheduleReconnect() {
+        guard activeRoomID != nil, connection != .online, reconnectTask == nil else { return }
+        if let deadline = reconnectDeadline {
+            guard Date() < deadline else {
+                giveUpConnecting()
+                return
+            }
+        } else {
+            reconnectDeadline = Date().addingTimeInterval(Self.reconnectWindow)
+        }
+        guard reconnectAttempts < Self.maxReconnectAttempts else {
+            giveUpConnecting()
+            return
+        }
+        reconnectAttempts += 1
+        let delay = Self.reconnectDelay(attempt: reconnectAttempts)
+        reconnectTask = Task { [weak self] in
+            try? await Task.sleep(nanoseconds: UInt64(delay * 1_000_000_000))
+            guard !Task.isCancelled, let self else { return }
+            self.reconnectTask = nil
+            guard self.activeRoomID != nil, self.connection != .online else { return }
+            self.connectSocket()
+        }
+    }
+
+    private func giveUpConnecting() {
+        reconnectTask?.cancel()
+        reconnectTask = nil
+        reconnectDeadline = nil
+        connection = .offline
+        lastError = "Комната офлайн: сервер не отвечает. Проверьте соединение и нажмите «Переподключиться»"
+    }
+
+    /// 1, 2, 4, 8, 16, 30 s with ±20% jitter: clients that lost the same server
+    /// do not reconnect in a synchronised burst.
+    private static func reconnectDelay(attempt: Int) -> TimeInterval {
+        let base = min(pow(2.0, Double(max(0, attempt - 1))), 30.0)
+        return base * Double.random(in: 0.8...1.2)
+    }
+
+    /// Cancels pending retries/watchdogs; used by activation, deactivation and
+    /// manual reconnect.
+    private func resetConnectionRetry() {
+        reconnectTask?.cancel()
+        reconnectTask = nil
+        connectWatchdog?.cancel()
+        connectWatchdog = nil
+        reconnectAttempts = 0
+        reconnectDeadline = nil
+    }
+
+    /// Drops a half-open socket (no pong for a while) and lets the normal retry
+    /// budget take over.
+    private func forceDisconnect(reason: String) {
+        connection = .offline
+        connectWatchdog?.cancel()
+        connectWatchdog = nil
+        socket?.finish()
+        socket = nil
+        socketStateChanged(.disconnected(reason: reason))
+    }
+
+    private func startBackgroundTimers() {
+        pingTask?.cancel()
+        reconcileTask?.cancel()
+        pingTask = Task { [weak self] in
+            while !Task.isCancelled {
+                try? await Task.sleep(nanoseconds: 15_000_000_000)
+                guard let self else { continue }
+                guard self.connection == .online else {
+                    self.pendingPongs.removeAll()
+                    continue
+                }
+                // Half-open socket: the network dropped without a close frame.
+                if Date().timeIntervalSince(self.lastPongAt) > Self.pingTimeout {
+                    self.pendingPongs.removeAll()
+                    self.forceDisconnect(reason: "Соединение с комнатой потеряно")
+                    continue
+                }
+                let t = Int64(Date().timeIntervalSince1970 * 1000)
+                self.pendingPongs[t] = Date()
+                self.socket?.send(["type": "ping", "clientTime": t])
+            }
+        }
+        // Reconcile the local playhead with the server clock once a second
+        // while connected (and while the app is playing a room track).
+        reconcileTask = Task { [weak self] in
+            while !Task.isCancelled {
+                try? await Task.sleep(nanoseconds: 1_000_000_000)
+                self?.reconcile()
+            }
+        }
+    }
+
+    /// Keeps AVPlayer within ~2.5 s of the authoritative transport position.
+    private func reconcile() {
+        guard connection == .online, let player = playerRef, player.isRoomMode,
+              snapshot?.playback.status == "playing" else { return }
+        let serverPos = livePosition
+        if abs(serverPos - player.currentTime) > 2.5 {
+            player.syncPosition(serverPos)
+        }
+    }
+
+    private func handle(_ message: RoomSocketMessage) {
+        switch message.kind {
+        case .welcome:
+            role = message.role ?? "guest"
+            if let room = message.room {
+                snapshot = room
+                applyPlayback(room.playback, force: true)
+            }
+            if let n = message.listeners { listeners = n }
+            pruneSelection()
+        case .state:
+            guard var snap = snapshot else { return }
+            if let pb = message.playback {
+                snap.playback = pb
+                if let q = message.queueIDs { snap.queue = q }
+                snapshot = snap
+                applyPlayback(pb, force: false)
+            }
+            if let n = message.listeners { listeners = n }
+            pruneSelection()
+        case .queue:
+            guard var snap = snapshot else { return }
+            if let tracks = message.tracks { snap.tracks = tracks }
+            if let q = message.queueIDs { snap.queue = q }
+            snapshot = snap
+            playerRef?.syncRoomQueue(queueTracks)
+            pruneSelection()
+            if let pb = message.raw["playback"] as? [String: Any], let data = try? JSONSerialization.data(withJSONObject: pb),
+               let parsed = try? RoomJSON.decoder.decode(RoomPlayback.self, from: data) {
+                applyPlayback(parsed, force: false)
+            }
+        case .presence:
+            listeners = message.listeners ?? listeners
+        case .pong:
+            lastPongAt = Date()
+            if let ct = message.raw["clientTime"] as? Double, let st = message.serverTimeMs,
+               let sentAt = pendingPongs.removeValue(forKey: Int64(ct)) {
+                let rtt = Date().timeIntervalSince(sentAt)
+                let nowLocal = Date().timeIntervalSince1970
+                // Offset so that serverTime ≈ nowLocal + offset at the moment the
+                // pong landed; midpoint-corrected estimate of the one-way delay.
+                let offset = st / 1000 - (nowLocal - rtt / 2)
+                clockOffset = clockOffset == 0 ? offset : clockOffset * 0.7 + offset * 0.3
+            }
+        case .ack:
+            break
+        case .error:
+            if let code = message.raw["code"] as? String, code == "room_deleted" {
+                lastError = "Комната удалена сервером"
+                if let id = activeRoomID {
+                    saved.removeAll { $0.id == id }
+                    persist()
+                }
+                deactivate()
+                return
+            }
+            if let text = message.errorMessage, !text.isEmpty {
+                // extract_failed / forbidden / rate_limited и пр.
+                lastError = text
+            }
+        }
+    }
+
+    // MARK: - Player projection
+
+    /// Projects the authoritative server transport onto the local player.
+    private func applyPlayback(_ pb: RoomPlayback, force: Bool) {
+        guard let player = playerRef else { return }
+        let targetID = pb.trackID.flatMap { UUID(uuidString: $0) }
+        let target = targetID.flatMap { id in snapshot?.tracks.first { $0.id == id } }
+
+        // Track change: reload the item at the synced position.
+        if let target, player.currentTrack?.id != target.id {
+            player.enterRoomMode()
+            player.playRoomTrack(target, queue: queueTracks, position: pb.position, autoPlay: pb.status == "playing")
+            return
+        }
+        if target == nil {
+            if player.currentTrack != nil { player.stop() }
+            return
+        }
+        player.enterRoomMode()
+        player.syncRoomQueue(queueTracks)
+        if pb.repeatOne != player.isRepeatEnabled {
+            player.setRepeatSilently(pb.repeatOne)
+        }
+        let serverPos = pb.status == "playing" ? livePosition : pb.position
+        switch pb.status {
+        case "playing":
+            if !player.isPlaying {
+                if abs(player.currentTime - serverPos) > 2.5 { player.syncPosition(serverPos) }
+                player.resumeFromRoom()
+            } else if abs(player.currentTime - serverPos) > 2.5 {
+                player.syncPosition(serverPos)
+            }
+        case "stopped":
+            if player.isPlaying { player.pauseFromRoom() }
+            player.syncPosition(0)
+        default: // paused
+            if player.isPlaying { player.pauseFromRoom() }
+            if abs(player.currentTime - pb.position) > 2.5 { player.syncPosition(pb.position) }
+        }
+        _ = force
+    }
+
+    // MARK: - REST plumbing
+
+    /// Uploads a local audio file; the server stores it and appends a track.
+    func upload(file: URL, track: Track, serverBase: String, roomID: String, token: String) async throws -> [String: Any] {
+        let attrs = try? FileManager.default.attributesOfItem(atPath: file.path)
+        let size = (attrs?[.size] as? Int64) ?? 0
+        guard size < 100 * 1024 * 1024 else {
+            throw RoomError.tooLarge("Файл «\(track.displayTitle)» больше 100 МБ — на сервер не загружен")
+        }
+        guard let url = Self.uploadURL(base: serverBase, roomID: roomID, track: track) else { throw RoomError.invalidServer }
+        var request = URLRequest(url: url)
+        request.httpMethod = "POST"
+        request.setValue("Bearer \(token)", forHTTPHeaderField: "Authorization")
+        request.setValue(Self.mimeFor(file), forHTTPHeaderField: "Content-Type")
+        let (data, response) = try await session.upload(for: request, fromFile: file)
+        try Self.validate(data, response)
+        return (try? JSONSerialization.jsonObject(with: data) as? [String: Any]) ?? [:]
+    }
+
+    private static func uploadURL(base: String, roomID: String, track: Track) -> URL? {
+        var comps = URLComponents(string: base + "/api/v1/rooms/\(roomID)/upload")
+        let seconds = track.duration.map { String(Int($0.rounded())) } ?? "0"
+        comps?.queryItems = [
+            URLQueryItem(name: "title", value: track.displayTitle),
+            URLQueryItem(name: "artist", value: track.artist),
+            URLQueryItem(name: "duration", value: seconds),
+        ]
+        return comps?.url
+    }
+
+    private static func mimeFor(_ url: URL) -> String {
+        switch url.pathExtension.lowercased() {
+        case "mp3": return "audio/mpeg"
+        case "m4a", "m4b", "mp4": return "audio/mp4"
+        case "flac": return "audio/flac"
+        case "wav": return "audio/wav"
+        case "ogg", "oga": return "audio/ogg"
+        case "opus": return "audio/opus"
+        case "aiff", "aif", "aifc": return "audio/aiff"
+        default: return "application/octet-stream"
+        }
+    }
+
+    /// Issues a JSON request. When `serverBase` is nil the active room's
+    /// server is used.
+    @discardableResult
+    func requestJSON(
+        _ method: String,
+        path: String,
+        serverBase: String? = nil,
+        token: String?,
+        body: [String: Any]? = nil,
+        timeout: TimeInterval? = nil
+    ) async throws -> [String: Any] {
+        let base = serverBase ?? activeRoom?.base ?? ""
+        guard let url = URL(string: base + path) else { throw RoomError.invalidServer }
+        var request = URLRequest(url: url)
+        request.httpMethod = method
+        if let timeout { request.timeoutInterval = timeout }
+        if let token, !token.isEmpty {
+            request.setValue("Bearer \(token)", forHTTPHeaderField: "Authorization")
+        }
+        if let body {
+            request.setValue("application/json", forHTTPHeaderField: "Content-Type")
+            request.httpBody = try JSONSerialization.data(withJSONObject: body)
+        }
+        let data: Data
+        let response: URLResponse
+        do {
+            (data, response) = try await session.data(for: request)
+        } catch let error as URLError where error.code == .timedOut {
+            throw RoomError.network("сервер не ответил вовремя")
+        } catch is CancellationError {
+            throw CancellationError()
+        }
+        try Self.validate(data, response)
+        if data.isEmpty { return [:] }
+        return (try? JSONSerialization.jsonObject(with: data) as? [String: Any]) ?? [:]
+    }
+
+    /// Shared with the create flow (which needs an explicit base).
+    func probeServer(_ raw: String) async throws -> [String: Any] {
+        guard let base = Self.normalizeServer(raw) else { throw RoomError.invalidServer }
+        let resp: [String: Any] = try await requestJSON("GET", path: "/api/v1/info", serverBase: base, token: nil, body: nil, timeout: 8)
+        guard (resp["product"] as? String) == "soundlink-server" else {
+            throw RoomError.server("По этому адресу не сервер SoundLink")
+        }
+        return resp
+    }
+
+    private static func validate(_ data: Data, _ response: URLResponse) throws {
+        guard let http = response as? HTTPURLResponse else {
+            throw RoomError.network("нет ответа HTTP")
+        }
+        switch http.statusCode {
+        case 200..<300: return
+        case 404: throw RoomError.notFound
+        case 403: throw RoomError.forbidden
+        case 429: throw RoomError.server("Слишком много запросов — попробуйте позже")
+        default:
+            let message = (try? JSONSerialization.jsonObject(with: data) as? [String: Any]).flatMap { $0?["message"] as? String }
+            throw RoomError.server(message ?? "Ошибка сервера (HTTP \(http.statusCode))")
+        }
+    }
+}
+
+extension SavedRoom {
+    /// Host token when we have it, else the guest token the room was joined with.
+    var tokenForControl: String { hostToken ?? guestToken }
+}

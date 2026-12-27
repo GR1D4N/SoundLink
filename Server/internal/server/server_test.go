@@ -1,0 +1,503 @@
+package server
+
+import (
+	"bytes"
+	"encoding/json"
+	"fmt"
+	"io"
+	"net/http"
+	"net/http/httptest"
+	"os"
+	"strings"
+	"testing"
+	"time"
+
+	"soundlink/server/internal/config"
+	"soundlink/server/internal/extract"
+	"soundlink/server/internal/model"
+	"soundlink/server/internal/room"
+)
+
+type testEnv struct {
+	t        *testing.T
+	srv      *httptest.Server
+	mgr      *room.Manager
+	upstream *httptest.Server
+	audio    []byte
+}
+
+func newTestEnv(t *testing.T) *testEnv {
+	t.Helper()
+	audio := make([]byte, 100_000)
+	for i := range audio {
+		audio[i] = byte(i * 7 % 251)
+	}
+	up := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if ct := r.Header.Get("X-Fail-Once"); ct == "403" {
+			http.Error(w, "gone", http.StatusForbidden)
+			return
+		}
+		w.Header().Set("Content-Type", "audio/mpeg")
+		w.Header().Set("Accept-Ranges", "bytes")
+		http.ServeContent(w, r, "a.mp3", time.Time{}, bytes.NewReader(audio))
+	}))
+	dataDir, err := os.MkdirTemp("", "sl-server-test")
+	if err != nil {
+		t.Fatal(err)
+	}
+	secret := make([]byte, 32)
+	for i := range secret {
+		secret[i] = byte(i)
+	}
+	cfg := &config.Config{
+		DataDir: dataDir, Secret: secret,
+		IdleTTL: time.Hour, TicketTTL: 5 * time.Minute, StreamTTL: time.Minute,
+		TLSMode: config.TLSOff, CORSOrigin: "*", MaxUploadMB: 5, MaxPlaylist: 50,
+	}
+	mgr := room.NewManager(room.ManagerOptions{
+		DataDir: dataDir, IdleTTL: cfg.IdleTTL, StreamTTL: cfg.StreamTTL,
+		Secret: secret, TicketTTL: cfg.TicketTTL,
+	})
+	ex := extract.New("", cfg.MaxPlaylist) // no yt-dlp in tests
+	srv := httptest.NewServer(New(cfg, mgr, ex).Handler())
+	t.Cleanup(func() {
+		srv.Close()
+		up.Close()
+		// Room mutation hooks may flush a last save concurrently; give them a
+		// moment before removing the data dir.
+		time.Sleep(50 * time.Millisecond)
+		os.RemoveAll(dataDir)
+	})
+	return &testEnv{t: t, srv: srv, mgr: mgr, upstream: up, audio: audio}
+}
+
+func (e *testEnv) do(method, path, token string, body any) (*http.Response, map[string]any) {
+	e.t.Helper()
+	var rdr io.Reader
+	if body != nil {
+		raw, _ := json.Marshal(body)
+		rdr = bytes.NewReader(raw)
+	}
+	req, err := http.NewRequest(method, e.srv.URL+path, rdr)
+	if err != nil {
+		e.t.Fatal(err)
+	}
+	if token != "" {
+		req.Header.Set("Authorization", "Bearer "+token)
+	}
+	if body != nil {
+		req.Header.Set("Content-Type", "application/json")
+	}
+	resp, err := http.DefaultClient.Do(req)
+	if err != nil {
+		e.t.Fatal(err)
+	}
+	rawBody, _ := io.ReadAll(resp.Body)
+	resp.Body.Close()
+	var out map[string]any
+	if len(rawBody) > 0 && rawBody[0] == '{' {
+		_ = json.Unmarshal(rawBody, &out)
+	}
+	// Restore a body for callers that stream responses.
+	resp.Body = io.NopCloser(bytes.NewReader(rawBody))
+	return resp, out
+}
+
+func (e *testEnv) createRoom(name string, collab bool) (roomID, host, guest, share string) {
+	e.t.Helper()
+	resp, body := e.do("POST", "/api/v1/rooms", "", map[string]any{"name": name, "collaborative": collab})
+	if resp.StatusCode != http.StatusCreated {
+		e.t.Fatalf("create: %d %+v", resp.StatusCode, body)
+	}
+	roomMap, _ := body["room"].(map[string]any)
+	roomID, _ = roomMap["id"].(string)
+	host, _ = body["hostToken"].(string)
+	share, _ = body["shareURL"].(string)
+	if i := strings.LastIndex(share, "#"); i >= 0 {
+		guest = share[i+1:]
+	}
+	if roomID == "" || host == "" || guest == "" {
+		e.t.Fatalf("bad create payload: %+v", body)
+	}
+	return
+}
+
+// ------------------------------------------------------------------ tests --
+
+func TestInfoAndHealth(t *testing.T) {
+	e := newTestEnv(t)
+	resp, body := e.do("GET", "/healthz", "", nil)
+	if resp.StatusCode != 200 || body["ok"] != true {
+		t.Fatalf("health: %d %+v", resp.StatusCode, body)
+	}
+	resp, body = e.do("GET", "/api/v1/info", "", nil)
+	if resp.StatusCode != 200 || body["product"] != "soundlink-server" {
+		t.Fatalf("info: %+v", body)
+	}
+}
+
+func TestAuthModel(t *testing.T) {
+	e := newTestEnv(t)
+	id, host, guest, _ := e.createRoom("A", false)
+
+	// Unknown room and bad token must be indistinguishable (both 404).
+	if resp, _ := e.do("GET", "/api/v1/rooms/zzzzzzzzzzzz", "whatever", nil); resp.StatusCode != 404 {
+		t.Fatalf("unknown room: %d", resp.StatusCode)
+	}
+	if resp, _ := e.do("GET", "/api/v1/rooms/"+id, "wrong-token", nil); resp.StatusCode != 404 {
+		t.Fatalf("bad token: %d", resp.StatusCode)
+	}
+	// Valid tokens: host and guest both read; only host controls.
+	if resp, body := e.do("GET", "/api/v1/rooms/"+id, host, nil); resp.StatusCode != 200 || body["role"] != "host" {
+		t.Fatalf("host read: %d %+v", resp.StatusCode, body)
+	}
+	if resp, body := e.do("GET", "/api/v1/rooms/"+id, guest, nil); resp.StatusCode != 200 || body["role"] != "guest" {
+		t.Fatalf("guest read: %d %+v", resp.StatusCode, body)
+	}
+	if resp, _ := e.do("POST", "/api/v1/rooms/"+id+"/play", guest, map[string]any{}); resp.StatusCode != 403 {
+		t.Fatalf("guest control in host-only room: %d", resp.StatusCode)
+	}
+	// Collaborative rooms let guests control.
+	id2, _, guest2, _ := e.createRoom("B", true)
+	if resp, _ := e.do("POST", "/api/v1/rooms/"+id2+"/pause", guest2, nil); resp.StatusCode != 200 {
+		t.Fatalf("guest control in collaborative room: %d", resp.StatusCode)
+	}
+}
+
+func TestAddURLIsAsync(t *testing.T) {
+	e := newTestEnv(t)
+	id, host, _, _ := e.createRoom("Async", true)
+
+	// addURL returns immediately with 202; parsing + queue broadcast happen in
+	// the background (extraction can take tens of seconds with yt-dlp).
+	resp, body := e.do("POST", "/api/v1/rooms/"+id+"/tracks/addURL", host, map[string]any{
+		"url": e.upstream.URL + "/async.mp3",
+	})
+	if resp.StatusCode != http.StatusAccepted || body["status"] != "accepted" {
+		t.Fatalf("addURL: %d %+v", resp.StatusCode, body)
+	}
+	deadline := time.Now().Add(5 * time.Second)
+	for {
+		_, roomBody := e.do("GET", "/api/v1/rooms/"+id, host, nil)
+		room := roomBody["room"].(map[string]any)
+		q, _ := room["queue"].([]any)
+		if len(q) > 0 {
+			// The idle room auto-starts playing with the first tracks.
+			pb := room["playback"].(map[string]any)
+			if pb["status"] != "playing" {
+				t.Fatalf("idle room did not autostart: %+v", pb)
+			}
+			break
+		}
+		if time.Now().After(deadline) {
+			t.Fatal("track never appeared after async addURL")
+		}
+		time.Sleep(20 * time.Millisecond)
+	}
+}
+
+func ptrStr(s string) *string { return &s }
+
+func TestHLSProxyRewritesAndServesSegments(t *testing.T) {
+	e := newTestEnv(t)
+
+	segmentBytes := bytes.Repeat([]byte("AAC-segment-"), 1024)
+	keyBytes := []byte("0123456789abcdef")
+	mux := http.NewServeMux()
+	mux.HandleFunc("/master.m3u8", func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "application/vnd.apple.mpegurl")
+		io.WriteString(w, "#EXTM3U\n"+
+			"#EXT-X-MEDIA:TYPE=AUDIO,GROUP-ID=\"a\",URI=\"alt.m3u8\"\n"+
+			"#EXT-X-STREAM-INF:BANDWIDTH=128000\n"+
+			"media.m3u8\n")
+	})
+	media := "#EXTM3U\n#EXT-X-TARGETDURATION:10\n#EXT-X-KEY:METHOD=AES-128,URI=\"key.bin\"\n#EXTINF:10,\nseg1.aac\n#EXT-X-ENDLIST\n"
+	mux.HandleFunc("/media.m3u8", func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "application/vnd.apple.mpegurl")
+		io.WriteString(w, media)
+	})
+	mux.HandleFunc("/alt.m3u8", func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "application/vnd.apple.mpegurl")
+		io.WriteString(w, media)
+	})
+	mux.HandleFunc("/key.bin", func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "application/octet-stream")
+		w.Write(keyBytes)
+	})
+	mux.HandleFunc("/seg1.aac", func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "audio/aac")
+		w.Write(segmentBytes)
+	})
+	upstream := httptest.NewServer(mux)
+	defer upstream.Close()
+
+	id, host, _, _ := e.createRoom("HLS", true)
+	_, body := e.do("POST", "/api/v1/rooms/"+id+"/tracks/add", host, map[string]any{
+		"tracks": []model.Track{{
+			Title: "Radio", SourceURL: upstream.URL + "/master.m3u8",
+			Source: ptrStr("HLS"), IsDirect: true,
+		}},
+	})
+	trackID := body["added"].([]any)[0].(map[string]any)["id"].(string)
+
+	_, ticket := e.do("GET", "/api/v1/rooms/"+id+"/ticket?trackID="+trackID, host, nil)
+	streamPath := ticket["url"].(string)
+	resp, err := http.Get(e.srv.URL + streamPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	master, _ := io.ReadAll(resp.Body)
+	resp.Body.Close()
+	if resp.StatusCode != 200 || !strings.Contains(resp.Header.Get("Content-Type"), "mpegurl") {
+		t.Fatalf("master: %d %q", resp.StatusCode, resp.Header.Get("Content-Type"))
+	}
+	masterText := string(master)
+	if !strings.Contains(masterText, "/uri?u=") {
+		t.Fatalf("playlist not rewritten: %s", masterText)
+	}
+	if strings.Contains(masterText, `URI="alt.m3u8"`) || strings.Contains(masterText, "media.m3u8\n") {
+		t.Fatalf("raw relative URIs leaked: %s", masterText)
+	}
+
+	// Fetch the rewritten media playlist (first bare URI line).
+	var mediaURL string
+	for _, line := range strings.Split(masterText, "\n") {
+		if strings.Contains(line, "/uri?u=") && !strings.HasPrefix(line, "#") {
+			mediaURL = strings.TrimSpace(line)
+			break
+		}
+	}
+	if mediaURL == "" {
+		t.Fatalf("no media URI in master: %s", masterText)
+	}
+	mresp, err := http.Get(mediaURL)
+	if err != nil {
+		t.Fatal(err)
+	}
+	mediaBody, _ := io.ReadAll(mresp.Body)
+	mresp.Body.Close()
+	if mresp.StatusCode != 200 {
+		t.Fatalf("media playlist: %d", mresp.StatusCode)
+	}
+	mediaText := string(mediaBody)
+	if strings.Contains(mediaText, `URI="key.bin"`) || strings.Contains(mediaText, "seg1.aac\n") {
+		t.Fatalf("media URIs not rewritten: %s", mediaText)
+	}
+
+	// Segment fetch through the signed URI route.
+	var segURL string
+	for _, line := range strings.Split(mediaText, "\n") {
+		if strings.Contains(line, "/uri?u=") && !strings.HasPrefix(line, "#") {
+			segURL = strings.TrimSpace(line)
+			break
+		}
+	}
+	if segURL == "" {
+		t.Fatalf("no segment URI: %s", mediaText)
+	}
+	sresp, err := http.Get(segURL)
+	if err != nil {
+		t.Fatal(err)
+	}
+	segBody, _ := io.ReadAll(sresp.Body)
+	sresp.Body.Close()
+	if !bytes.Equal(segBody, segmentBytes) {
+		t.Fatalf("segment mismatch: %d bytes", len(segBody))
+	}
+
+	// Forged sub-resource ticket is rejected.
+	forged := strings.Replace(segURL, "t=", "t=x", 1)
+	if r, _ := http.Get(forged); r.StatusCode != http.StatusForbidden {
+		t.Fatalf("forged uri ticket: %d", r.StatusCode)
+	}
+}
+
+func TestPlaybackFlowAndStreamProxy(t *testing.T) {
+	e := newTestEnv(t)
+	id, host, guest, _ := e.createRoom("Stream", true)
+
+	// Add a client-resolved direct track (our upstream test server).
+	resp, body := e.do("POST", "/api/v1/rooms/"+id+"/tracks/add", host, map[string]any{
+		"tracks": []model.Track{{Title: "Song", SourceURL: e.upstream.URL + "/a.mp3", IsDirect: true}},
+	})
+	if resp.StatusCode != http.StatusOK {
+		t.Fatalf("add: %d %+v", resp.StatusCode, body)
+	}
+	added, _ := body["added"].([]any)
+	if len(added) != 1 {
+		t.Fatalf("added: %+v", body)
+	}
+	track := added[0].(map[string]any)
+	trackID := track["id"].(string)
+	// Public snapshot never exposes streamURL.
+	if _, ok := track["streamURL"]; ok {
+		t.Fatalf("streamURL leaked in response: %+v", track)
+	}
+
+	// Play + verify playback is reported.
+	if resp, body := e.do("POST", "/api/v1/rooms/"+id+"/play", guest, map[string]any{"trackID": trackID}); resp.StatusCode != 200 {
+		t.Fatalf("play: %d %+v", resp.StatusCode, body)
+	}
+
+	// Ticket -> range GET via the proxy (no Authorization header on /stream).
+	resp, ticket := e.do("GET", "/api/v1/rooms/"+id+"/ticket?trackID="+trackID, guest, nil)
+	urlPath, _ := ticket["url"].(string)
+	if resp.StatusCode != 200 || urlPath == "" {
+		t.Fatalf("ticket: %d %+v", resp.StatusCode, ticket)
+	}
+	req, _ := http.NewRequest("GET", e.srv.URL+urlPath, nil)
+	req.Header.Set("Range", "bytes=1000-1999")
+	hresp, err := http.DefaultClient.Do(req)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer hresp.Body.Close()
+	if hresp.StatusCode != http.StatusPartialContent {
+		t.Fatalf("expected 206, got %d", hresp.StatusCode)
+	}
+	if cr := hresp.Header.Get("Content-Range"); cr != fmt.Sprintf("bytes 1000-1999/%d", len(e.audio)) {
+		t.Fatalf("content-range: %q", cr)
+	}
+	part, _ := io.ReadAll(hresp.Body)
+	if !bytes.Equal(part, e.audio[1000:2000]) {
+		t.Fatalf("body mismatch (len %d)", len(part))
+	}
+
+	// Forged tickets are rejected.
+	bad := strings.Replace(urlPath, "t=", "t=x", 1)
+	if resp, _ := http.Get(e.srv.URL + bad); resp.StatusCode != http.StatusForbidden {
+		t.Fatalf("forged ticket: %d", resp.StatusCode)
+	}
+
+	// Guest from *another* room cannot even get a ticket here (404).
+	idOther, _, guestOther, _ := e.createRoom("Other", true)
+	_ = idOther
+	if resp, _ := e.do("GET", "/api/v1/rooms/"+id+"/ticket?trackID="+trackID, guestOther, nil); resp.StatusCode != 404 {
+		t.Fatalf("cross-room ticket: %d", resp.StatusCode)
+	}
+}
+
+func TestUploadServedFromDisk(t *testing.T) {
+	e := newTestEnv(t)
+	id, host, _, _ := e.createRoom("Uploads", false)
+
+	payload := bytes.Repeat([]byte("ID3fake-audio"), 4096)
+	req, _ := http.NewRequest("POST", e.srv.URL+"/api/v1/rooms/"+id+"/upload?title=Локальный&duration=12", bytes.NewReader(payload))
+	req.Header.Set("Content-Type", "audio/mpeg")
+	req.Header.Set("Authorization", "Bearer "+host)
+	resp, err := http.DefaultClient.Do(req)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var body map[string]any
+	_ = json.NewDecoder(resp.Body).Decode(&body)
+	resp.Body.Close()
+	if resp.StatusCode != http.StatusCreated {
+		t.Fatalf("upload: %d %+v", resp.StatusCode, body)
+	}
+	trackID := body["track"].(map[string]any)["id"].(string)
+
+	// Guests cannot upload in host-only rooms.
+	_, guestTok := e.tokens(id, host)
+	reqBad, _ := http.NewRequest("POST", e.srv.URL+"/api/v1/rooms/"+id+"/upload", bytes.NewReader(payload))
+	reqBad.Header.Set("Authorization", "Bearer "+guestTok)
+	if resp, _ := http.DefaultClient.Do(reqBad); resp.StatusCode != http.StatusForbidden {
+		t.Fatalf("guest upload should be 403: %d", resp.StatusCode)
+	}
+
+	// Ticket + full and ranged fetch.
+	_, ticket := e.do("GET", "/api/v1/rooms/"+id+"/ticket?trackID="+trackID, host, nil)
+	urlPath := ticket["url"].(string)
+	hresp, err := http.Get(e.srv.URL + urlPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	got, _ := io.ReadAll(hresp.Body)
+	hresp.Body.Close()
+	if !bytes.Equal(got, payload) {
+		t.Fatalf("uploaded bytes mismatch: %d vs %d", len(got), len(payload))
+	}
+	req2, _ := http.NewRequest("GET", e.srv.URL+urlPath, nil)
+	req2.Header.Set("Range", "bytes=0-9")
+	hresp2, _ := http.DefaultClient.Do(req2)
+	part, _ := io.ReadAll(hresp2.Body)
+	hresp2.Body.Close()
+	if hresp2.StatusCode != 206 || !bytes.Equal(part, payload[:10]) {
+		t.Fatalf("ranged upload fetch: %d %v", hresp2.StatusCode, part)
+	}
+}
+
+// tokens returns the guest token for a room via a host-authorized read plus
+// the room doc (test helper).
+func (e *testEnv) tokens(id, host string) (string, string) {
+	e.t.Helper()
+	resp, body := e.do("GET", "/api/v1/rooms/"+id, host, nil)
+	if resp.StatusCode != 200 {
+		e.t.Fatalf("read room: %d", resp.StatusCode)
+	}
+	rm := body["room"].(map[string]any)
+	guest := e.guestOf(rm["id"].(string))
+	return rm["id"].(string), guest
+}
+
+// guestOf reads the guest token straight from the persisted room doc.
+func (e *testEnv) guestOf(id string) string {
+	e.t.Helper()
+	rm, ok := e.mgr.Wake(id)
+	if !ok {
+		e.t.Fatal("room missing")
+	}
+	return rm.GuestToken()
+}
+
+func TestRoomLifecycleDelete(t *testing.T) {
+	e := newTestEnv(t)
+	id, host, guest, _ := e.createRoom("Bye", true)
+	_ = guest
+	if resp, _ := e.do("DELETE", "/api/v1/rooms/"+id, guest, nil); resp.StatusCode != 403 {
+		t.Fatalf("guest delete should be 403: %d", resp.StatusCode)
+	}
+	if resp, _ := e.do("DELETE", "/api/v1/rooms/"+id, host, nil); resp.StatusCode != 200 {
+		t.Fatalf("host delete: %d", resp.StatusCode)
+	}
+	if resp, _ := e.do("GET", "/api/v1/rooms/"+id, host, nil); resp.StatusCode != 404 {
+		t.Fatalf("deleted room readable: %d", resp.StatusCode)
+	}
+}
+
+func TestRemoveTrackAndReorder(t *testing.T) {
+	e := newTestEnv(t)
+	id, host, _, _ := e.createRoom("Queue", true)
+	_, body := e.do("POST", "/api/v1/rooms/"+id+"/tracks/add", host, map[string]any{
+		"tracks": []model.Track{
+			{Title: "1", SourceURL: e.upstream.URL + "/1.mp3", IsDirect: true},
+			{Title: "2", SourceURL: e.upstream.URL + "/2.mp3", IsDirect: true},
+			{Title: "3", SourceURL: e.upstream.URL + "/3.mp3", IsDirect: true},
+		},
+	})
+	added := body["added"].([]any)
+	ids := make([]string, 0, 3)
+	for _, a := range added {
+		ids = append(ids, a.(map[string]any)["id"].(string))
+	}
+	// Reorder 3,1,2.
+	resp, _ := e.do("POST", "/api/v1/rooms/"+id+"/queue/reorder", host, map[string]any{"queue": []string{ids[2], ids[0], ids[1]}})
+	if resp.StatusCode != 200 {
+		t.Fatalf("reorder: %d", resp.StatusCode)
+	}
+	_, roomBody := e.do("GET", "/api/v1/rooms/"+id, host, nil)
+	q := roomBody["room"].(map[string]any)["queue"].([]any)
+	if len(q) != 3 || q[0].(string) != ids[2] {
+		t.Fatalf("queue not reordered: %+v", q)
+	}
+	// Remove current -> advances.
+	e.do("POST", "/api/v1/rooms/"+id+"/play", host, map[string]any{"trackID": ids[2]})
+	if resp, _ := e.do("DELETE", "/api/v1/rooms/"+id+"/tracks/"+ids[2], host, nil); resp.StatusCode != 200 {
+		t.Fatalf("remove: %d", resp.StatusCode)
+	}
+	_, roomBody = e.do("GET", "/api/v1/rooms/"+id, host, nil)
+	pb := roomBody["room"].(map[string]any)["playback"].(map[string]any)
+	if pb["trackID"] == ids[2] {
+		t.Fatalf("removed track still current: %+v", pb)
+	}
+}

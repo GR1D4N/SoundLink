@@ -241,9 +241,11 @@ enum DropHandler {
 
 struct SidebarView: View {
     @Environment(LibraryStore.self) private var store
+    @Environment(RoomsStore.self) private var rooms
 
     @State private var showNewPlaylist = false
     @State private var newPlaylistName = ""
+    @State private var showRoomCreate = false
 
     var body: some View {
         GeometryReader { geo in
@@ -255,8 +257,9 @@ struct SidebarView: View {
                         icon: "music.note.list",
                         title: "Все треки",
                         count: store.library.tracks.count,
-                        isSelected: store.selectedPlaylistID == nil
+                        isSelected: store.selectedPlaylistID == nil && store.selectedRoomID == nil
                     ) {
+                        store.openRoom(nil)
                         store.clearPlaylistSelection()
                         store.selectedPlaylistID = nil
                     }
@@ -308,6 +311,41 @@ struct SidebarView: View {
                         }
                         .padding(.top, 2)
                     }
+
+                    // MARK: ROOM'S
+
+                    HStack {
+                        sectionLabel("ROOM’S")
+                        Spacer()
+                        Button {
+                            showRoomCreate = true
+                        } label: {
+                            Image(systemName: "plus")
+                                .font(.system(size: 11, weight: .bold))
+                                .foregroundStyle(Theme.text.opacity(0.9))
+                                .frame(width: 24, height: 24)
+                                .glassCircle(interactive: true)
+                                .contentShape(Circle())
+                        }
+                        .buttonStyle(.plain)
+                        .focusEffectDisabled()
+                        .help("Новая комната")
+                    }
+                    .padding(.top, 18)
+
+                    if rooms.saved.isEmpty {
+                        Text("Создайте комнату или вставьте\nссылку-приглашение в строку сверху — и музыка заиграет для всех.")
+                            .font(.system(size: 12))
+                            .foregroundStyle(Theme.textTertiary)
+                            .lineSpacing(2)
+                            .padding(.horizontal, 10)
+                            .padding(.top, 8)
+                    } else {
+                        ForEach(rooms.saved) { room in
+                            RoomSidebarRow(room: room)
+                        }
+                        .padding(.top, 2)
+                    }
                 }
                 .padding(.horizontal, 10)
                 .padding(.top, 16)
@@ -323,6 +361,12 @@ struct SidebarView: View {
             Button("Отмена", role: .cancel) {}
         } message: {
             Text("Введите название плейлиста")
+        }
+        .sheet(isPresented: $showRoomCreate) {
+            RoomCreateView()
+                .environment(store)
+                .environment(rooms)
+                .presentationBackground(Color.black)
         }
     }
 
@@ -536,4 +580,87 @@ struct PlaylistSidebarRow: View {
         store.handlePlaylistClick(playlist.id, toggleSelection: shift)
     }
 
+}
+
+/// Sidebar row of a saved room: name, server/live hints and a context menu
+/// (copy invite, reconnect, leave/forget).
+struct RoomSidebarRow: View {
+    @Environment(LibraryStore.self) private var store
+    @Environment(RoomsStore.self) private var rooms
+    let room: SavedRoom
+
+    @State private var hovering = false
+
+    private var isSelected: Bool { store.selectedRoomID == room.id }
+    private var isLive: Bool { rooms.activeRoomID == room.id && rooms.connection == .online }
+
+    var body: some View {
+        Button {
+            open()
+        } label: {
+            HStack(spacing: 9) {
+                Image(systemName: room.hostToken != nil ? "person.wave.2.fill" : "person.3.fill")
+                    .font(.system(size: 12, weight: .semibold))
+                    .foregroundStyle(isSelected || isLive ? Theme.accent : Theme.textSecondary)
+                    .frame(width: 16)
+                VStack(alignment: .leading, spacing: 0) {
+                    Text(room.name)
+                        .font(.system(size: 13, weight: isSelected ? .semibold : .medium))
+                        .foregroundStyle(isSelected ? Theme.text : Theme.textSecondary)
+                        .lineLimit(1)
+                }
+                Spacer(minLength: 4)
+                if isLive {
+                    Circle()
+                        .fill(Theme.success)
+                        .frame(width: 6, height: 6)
+                }
+            }
+            .padding(.horizontal, 10)
+            .frame(height: 36)
+            .background(
+                RoundedRectangle(cornerRadius: 11, style: .continuous)
+                    .fill(isSelected ? Theme.accentSoft : (hovering ? Theme.hover : Color.clear))
+            )
+            .overlay(
+                RoundedRectangle(cornerRadius: 11, style: .continuous)
+                    .stroke(isSelected ? Theme.accent.opacity(0.55) : Color.clear, lineWidth: 0.8)
+            )
+            .contentShape(Rectangle())
+        }
+        .buttonStyle(.plain)
+        .focusEffectDisabled()
+        .onHover { hovering = $0 }
+        .contextMenu {
+            Button {
+                NSPasteboard.general.clearContents()
+                NSPasteboard.general.setString(room.shareURL, forType: .string)
+                store.showToast("Ссылка-приглашение скопирована")
+            } label: {
+                Label("Скопировать ссылку", systemImage: "link")
+            }
+            Button {
+                open()
+            } label: {
+                Label("Переподключиться", systemImage: "arrow.clockwise")
+            }
+            Divider()
+            Button("Забыть комнату", role: .destructive) {
+                rooms.forget(room)
+                if store.selectedRoomID == room.id { store.openRoom(nil) }
+            }
+        }
+    }
+
+    private func open() {
+        store.openRoom(room.id)
+        if rooms.activeRoomID != room.id {
+            var updated = room
+            updated.lastJoinedAt = Date()
+            rooms.activate(updated)
+        } else if rooms.connection != .online {
+            // Auto-retries are bounded; clicking the room retries immediately.
+            rooms.reconnect()
+        }
+    }
 }
