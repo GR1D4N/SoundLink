@@ -6,11 +6,13 @@ struct RootView: View {
     @Environment(LibraryStore.self) private var store
     @Environment(AudioPlayer.self) private var player
     @Environment(RoomsStore.self) private var rooms
+    @Environment(StreamsStore.self) private var streams
     @State private var didRunDevHooks = false
     @State private var isDropTargeted = false
 
     var body: some View {
         @Bindable var store = store
+        @Bindable var streams = streams
 
         ZStack(alignment: .top) {
             AmbientBackground()
@@ -29,9 +31,10 @@ struct RootView: View {
 
                         ContentView()
                             .frame(maxWidth: .infinity, maxHeight: .infinity)
-                            // Stop at the bottom edge of the player bar so rows never peek
-                            // out below it into the window margin.
-                            .padding(.bottom, 12)
+                            // A live-stream chat ends at the player bar instead of
+                            // sliding underneath it. Other views intentionally
+                            // scroll behind the floating glass panel.
+                            .padding(.bottom, store.selectedStreamID != nil ? PlayerBarLayout.overlayHeight : 12)
                     }
                     .padding(.horizontal, 12)
                     .padding(.top, 2)
@@ -40,7 +43,7 @@ struct RootView: View {
                     PlayerBar()
                         .glassRounded(cornerRadius: 28)
                         .padding(.horizontal, 12)
-                        .padding(.bottom, 12)
+                        .padding(.bottom, PlayerBarLayout.bottomMargin)
                 }
             }
 
@@ -100,6 +103,11 @@ struct RootView: View {
             rooms.lastError = nil
             store.showToast(message, error: true)
         }
+        .onChange(of: streams.lastError) { _, newValue in
+            guard let message = newValue else { return }
+            streams.lastError = nil
+            store.showToast(message, error: true)
+        }
         .preferredColorScheme(.dark)
         .allowsHitTesting(store.isLibraryLoaded)
         .onAppear { [weak player] in
@@ -114,6 +122,13 @@ struct RootView: View {
             }
             if let player {
                 rooms.attach(player: player)
+                streams.attach(player: player)
+            }
+            streams.onActiveStreamClosed = { [weak currentStore] id in
+                guard let currentStore else { return }
+                if currentStore.selectedStreamID == id {
+                    currentStore.openStream(nil)
+                }
             }
             runDevHooksIfNeeded()
         }
@@ -121,6 +136,14 @@ struct RootView: View {
             PlaylistPickerView(prompt: prompt)
                 .environment(store)
                 .environment(player)
+                .presentationBackground(Color.black)
+        }
+        .sheet(item: $streams.sheet) { _ in
+            StreamsSheetView()
+                .environment(store)
+                .environment(player)
+                .environment(rooms)
+                .environment(streams)
                 .presentationBackground(Color.black)
         }
     }
@@ -166,7 +189,7 @@ struct RootView: View {
         let autoplay = env["LINKPLAY_AUTOPLAY"] == "1"
         let quit = env["LINKPLAY_SNAPSHOT_QUIT"] != nil
 
-        guard snapshotPath != nil || !testLinks.isEmpty || env["SOUNDLINK_ROOM_URL"] != nil else { return }
+        guard snapshotPath != nil || !testLinks.isEmpty || env["SOUNDLINK_ROOM_URL"] != nil || env["SOUNDLINK_STREAM_URL"] != nil || env["SOUNDLINK_DEV_AUTOSTREAM"] == "1" || env["SOUNDLINK_DEV_OPEN_CREATE"] == "1" else { return }
 
         let snapshotDelay = Double(env["LINKPLAY_SNAPSHOT_DELAY"] ?? "2.5") ?? 2.5
         let exportDelay = Double(env["LINKPLAY_EXPORT_DELAY"] ?? "3.0") ?? 3.0
@@ -180,6 +203,68 @@ struct RootView: View {
                 Task { @MainActor in
                     if let room = try? await rooms.join(link: link) {
                         store.openRoom(room.id)
+                    }
+                }
+            }
+            if let raw = env["SOUNDLINK_STREAM_URL"], let link = StreamLink.parse(raw) {
+                let streams = self.streams
+                if let stream = try? await streams.join(link: link) {
+                    if !stream.isHost { store.openStream(stream.id) }
+                    if let nick = env["SOUNDLINK_STREAM_NICK"], !nick.isEmpty {
+                        await streams.login(nick: nick)
+                        if let message = env["SOUNDLINK_STREAM_MESSAGE"], !message.isEmpty {
+                            streams.sendChat(message)
+                        }
+                    }
+                }
+            }
+            if env["SOUNDLINK_DEV_OPEN_CREATE"] == "1" {
+                self.streams.presentCreate()
+            }
+            if env["SOUNDLINK_DEV_AUTOSTREAM"] == "1" {
+                let streams = self.streams
+                Task { @MainActor in
+                    try? await Task.sleep(nanoseconds: 1_000_000_000)
+                    let first = streams.selectedSourceID ?? streams.sources.first?.id
+                    do {
+                        let stream = try await streams.createStream(
+                            serverRaw: "http://127.0.0.1:8090",
+                            name: "Auto Stream Test",
+                            sourceID: first
+                        )
+                        print("[dev] autostream \(stream.id) share=\(stream.shareURL) source=\(first ?? "nil")")
+                        fflush(stdout)
+                        try? await Task.sleep(nanoseconds: 800_000_000)
+                        print("[dev] autostream selected=\(streams.selectedSourceID ?? "nil") sources=\(streams.sources.map(\.id))")
+                        fflush(stdout)
+                        if env["SOUNDLINK_DEV_AUTOSTREAM_MONITOR"] == "1" {
+                            streams.toggleMonitoring()
+                            print("[dev] autostream monitoring=\(streams.isMonitoring)")
+                            fflush(stdout)
+                        }
+                        try? await Task.sleep(nanoseconds: 4_000_000_000)
+                        let cycles = max(1, Int(env["SOUNDLINK_DEV_AUTOSTREAM_CYCLES"] ?? "1") ?? 1)
+                        let pool = streams.sources
+                        for cycle in 0..<cycles {
+                            guard pool.count > 1 else { break }
+                            let next = pool[(cycle + 1) % pool.count].id
+                            print("[dev] autostream switching source -> \(next) (cycle \(cycle + 1))")
+                            streams.changeSource(next)
+                            try? await Task.sleep(nanoseconds: 2_500_000_000)
+                            print("[dev] autostream cycle \(cycle + 1) capturing=\(streams.isCapturing) level=\(String(format: "%.2f", streams.level)) broadcasting=\(streams.isBroadcasting)")
+                            fflush(stdout)
+                            try? await Task.sleep(nanoseconds: 500_000_000)
+                        }
+                        print("[dev] autostream after switch level=\(String(format: "%.2f", streams.level)) broadcasting=\(streams.isBroadcasting) live=\(streams.live) capturing=\(streams.isCapturing)")
+                        fflush(stdout)
+                        if env["SOUNDLINK_DEV_AUTOSTREAM_QUIT"] == "1" {
+                            _ = await streams.stopBroadcast(id: stream.id)
+                            try? await Task.sleep(nanoseconds: 300_000_000)
+                            exit(0)
+                        }
+                    } catch {
+                        print("[dev] autostream failed: \(error)")
+                        if env["SOUNDLINK_DEV_AUTOSTREAM_QUIT"] == "1" { exit(1) }
                     }
                 }
             }
@@ -368,7 +453,7 @@ struct RootView: View {
                     let queue = player.queue.map(\.displayTitle).joined(separator: " | ")
                     let playlistSelection = store.selectedPlaylistsInOrder.map(\.name).joined(separator: ", ")
                     let linkDraft = store.linkInput.replacingOccurrences(of: "\n", with: " | ")
-                    print("[dev] snapshot -> \(snapshotPath) | tracks=\(store.library.tracks.count) playlists=\(store.library.playlists.count) current=\(current) playing=\(player.isPlaying) loading=\(player.isLoading) t=\(String(format: "%.1f", player.currentTime))/\(String(format: "%.1f", player.duration)) error=\(player.errorMessage ?? "nil") toast=\(store.toast?.text ?? "nil") queue=\(player.queue.count) [\(queue)] vol=\(String(format: "%.2f", player.volume)) repeat=\(player.isRepeatEnabled) sel=\(store.selectedTrackIDs.count) prompt=\(store.pendingPlaylistPrompt != nil) view=\(store.tracksInCurrentView.count) psel=[\(playlistSelection)] link=[\(linkDraft)]")
+                    print("[dev] snapshot -> \(snapshotPath) | tracks=\(store.library.tracks.count) playlists=\(store.library.playlists.count) current=\(current) playing=\(player.isPlaying) loading=\(player.isLoading) t=\(String(format: "%.1f", player.currentTime))/\(String(format: "%.1f", player.duration)) error=\(player.errorMessage ?? "nil") toast=\(store.toast?.text ?? "nil") queue=\(player.queue.count) [\(queue)] vol=\(String(format: "%.2f", player.volume)) repeat=\(player.isRepeatEnabled) sel=\(store.selectedTrackIDs.count) prompt=\(store.pendingPlaylistPrompt != nil) view=\(store.tracksInCurrentView.count) psel=[\(playlistSelection)] link=[\(linkDraft)] stream=\(streams.info?.name ?? "nil") live=\(streams.live) chat=\(streams.chat.count) nick=\(streams.loginNick ?? "nil") sconn=\(streams.connection.rawValue) sview=\(store.selectedStreamID ?? "nil")")
                     fflush(stdout)
                     if quit {
                         store.flushPendingSaveAndWait()

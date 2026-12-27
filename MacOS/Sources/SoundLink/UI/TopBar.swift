@@ -4,10 +4,20 @@ import AppKit
 struct TopBar: View {
     @Environment(LibraryStore.self) private var store
     @Environment(RoomsStore.self) private var rooms
+    @Environment(StreamsStore.self) private var streams
     @FocusState private var linkFocused: Bool
+    @State private var showBuildVersion = false
 
     private var canSubmit: Bool {
         !store.linkInput.trimmed.isEmpty && !store.isAdding
+    }
+
+    /// Build string revealed under the app title on a triple click.
+    private var buildVersionText: String {
+        let info = Bundle.main.infoDictionary
+        let short = info?["CFBundleShortVersionString"] as? String ?? "0.0.0"
+        let build = info?["CFBundleVersion"] as? String ?? "0"
+        return "\(short) (\(build))"
     }
 
     var body: some View {
@@ -17,11 +27,27 @@ struct TopBar: View {
             WindowDragArea()
 
             HStack(spacing: 12) {
-                Text("SoundLink")
-                    .font(.system(size: 17, weight: .bold, design: .rounded))
-                    .foregroundStyle(Theme.text)
-                    .padding(.leading, 66)
-                    .frame(width: 232, alignment: .leading)
+                VStack(alignment: .center, spacing: 2) {
+                    Text("SoundLink")
+                        .font(.system(size: 17, weight: .bold, design: .rounded))
+                        .foregroundStyle(Theme.text)
+                    if showBuildVersion {
+                        Text(buildVersionText)
+                            .font(.system(size: 10.5, weight: .semibold))
+                            .tracking(0.8)
+                            .foregroundStyle(Theme.textTertiary)
+                            .lineLimit(1)
+                            .transition(.opacity)
+                    }
+                }
+                .contentShape(Rectangle())
+                .onTapGesture(count: 3) {
+                    withAnimation(.easeOut(duration: 0.18)) {
+                        showBuildVersion.toggle()
+                    }
+                }
+                .help("Нажмите трижды, чтобы показать версию сборки")
+                .frame(width: 232, alignment: .center)
 
                 GlassGroup(spacing: 10) {
                     HStack(spacing: 10) {
@@ -131,6 +157,34 @@ struct TopBar: View {
         store.linkInput = ""
         Task {
             for item in items {
+                // A live-stream invite joins STREAM'S; checked before rooms
+                // because both ///r/ and /s/ links end with a 12-char id.
+                if let streamLink = StreamLink.parse(item) {
+                    do {
+                        let stream = try await streams.join(link: streamLink)
+                        if !stream.isHost { store.openStream(stream.id) }
+                        store.showToast("Трансляция «\(stream.name)» подключена")
+                        continue
+                    } catch StreamError.notFound where streamLink.universal {
+                        // /j/<id> is universal: the server resolves it to a room
+                        // when no live stream with this id exists.
+                        if let roomLink = RoomLink.parse(item) {
+                            do {
+                                let room = try await rooms.join(link: roomLink)
+                                store.openRoom(room.id)
+                                store.showToast("Комната «\(room.name)» подключена")
+                            } catch {
+                                store.showToast(error.localizedDescription, error: true)
+                            }
+                            continue
+                        }
+                        store.showToast("Трансляция или комната не найдены", error: true)
+                        continue
+                    } catch {
+                        store.showToast(error.localizedDescription, error: true)
+                        continue
+                    }
+                }
                 // A room invite link joins the room instead of importing it as tracks.
                 if let link = RoomLink.parse(item), !link.serverURL.isEmpty {
                     do {

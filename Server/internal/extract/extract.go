@@ -81,8 +81,24 @@ type Result struct {
 // browserUA imitates the web client many CDNs expect.
 const browserUA = "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36"
 
+// ExtractOptions controls optional source kinds for one extraction call.
+type ExtractOptions struct {
+	// AllowLocalFiles permits server-local paths / file:// URLs. Callers only
+	// set it for hosts when SL_ALLOW_LOCAL_FILES is enabled on the instance.
+	AllowLocalFiles bool
+}
+
 // Extract parses a single source link into tracks.
 func (e *Extractor) Extract(ctx context.Context, raw string) (*Result, error) {
+	return e.ExtractWithOptions(ctx, raw, ExtractOptions{})
+}
+
+// ExtractWithOptions parses a single source link, optionally accepting local
+// files on the server (audio paths or `.link`/`.json` configs).
+func (e *Extractor) ExtractWithOptions(ctx context.Context, raw string, opts ExtractOptions) (*Result, error) {
+	if opts.AllowLocalFiles && IsLocalSource(raw) {
+		return e.extractLocal(raw)
+	}
 	normalized, err := NormalizeURL(raw)
 	if err != nil {
 		return nil, err
@@ -100,9 +116,9 @@ func (e *Extractor) Extract(ctx context.Context, raw string) (*Result, error) {
 	case ext == ".m3u8":
 		return hlsResult(normalized), nil
 	case configExtensions[ext]:
-		return e.extractConfig(ctx, normalized.String())
+		return e.extractConfig(ctx, normalized.String(), opts)
 	case directExtensions[ext]:
-		return e.extractDirect(ctx, normalized)
+		return e.extractDirect(ctx, normalized, opts)
 	}
 	// Unknown/extensionless: sniff, then fall back to yt-dlp.
 	kind, ctype, err := e.probe(ctx, normalized)
@@ -111,7 +127,7 @@ func (e *Extractor) Extract(ctx context.Context, raw string) (*Result, error) {
 		case probeAudio:
 			return e.directTrack(normalized, ctype), nil
 		case probeJSON:
-			return e.extractConfig(ctx, normalized.String())
+			return e.extractConfig(ctx, normalized.String(), opts)
 		case probeHLS:
 			return hlsResult(normalized), nil
 		}
@@ -236,14 +252,14 @@ func (e *Extractor) probeOnce(ctx context.Context, u *url.URL, method string) (s
 	return ctype, prefix, nil
 }
 
-func (e *Extractor) extractDirect(ctx context.Context, u *url.URL) (*Result, error) {
+func (e *Extractor) extractDirect(ctx context.Context, u *url.URL, opts ExtractOptions) (*Result, error) {
 	kind, ctype, err := e.probe(ctx, u)
 	if err != nil || kind == probeOther {
 		// Extension alone is a strong hint; still accept it as direct.
 		return e.directTrack(u, "audio/mpeg"), nil
 	}
 	if kind == probeJSON {
-		return e.extractConfig(ctx, u.String())
+		return e.extractConfig(ctx, u.String(), opts)
 	}
 	return e.directTrack(u, ctype), nil
 }
@@ -279,7 +295,7 @@ func (e *Extractor) directTrack(u *url.URL, ctype string) *Result {
 
 const maxConfigBytes = 32 << 20
 
-func (e *Extractor) extractConfig(ctx context.Context, rawURL string) (*Result, error) {
+func (e *Extractor) extractConfig(ctx context.Context, rawURL string, opts ExtractOptions) (*Result, error) {
 	reqCtx, cancel := context.WithTimeout(ctx, 20*time.Second)
 	defer cancel()
 	req, err := http.NewRequestWithContext(reqCtx, http.MethodGet, rawURL, nil)
@@ -302,15 +318,29 @@ func (e *Extractor) extractConfig(ctx context.Context, rawURL string) (*Result, 
 	if len(body) > maxConfigBytes {
 		return nil, ErrTooLarge
 	}
-	return e.ParseConfig(body)
+	return e.ParseConfigWithOptions(body, ParseOptions{AllowLocalFiles: opts.AllowLocalFiles})
+}
+
+// ParseOptions controls config decoding for one import.
+type ParseOptions struct {
+	// AllowLocalFiles keeps tracks whose sourceURL points at a file that exists
+	// on the server (instead of dropping them).
+	AllowLocalFiles bool
 }
 
 // ParseConfig decodes `.link` envelopes, raw library JSON and bare track
-// arrays — the same leniency as the desktop client. Every playlist of a config
-// is merged into one ordered list (a track listed in several playlists appears
-// once), and tracks that point at the importer's disk are dropped because a
-// room lives on the server and cannot read local files.
+// arrays — the same leniency as the desktop client. Local paths are dropped
+// (a room normally cannot read the importer's disk).
 func (e *Extractor) ParseConfig(body []byte) (*Result, error) {
+	return e.ParseConfigWithOptions(body, ParseOptions{})
+}
+
+// ParseConfigWithOptions is ParseConfig with explicit local-file handling.
+// Every playlist of a config is merged into one ordered list (a track listed in
+// several playlists appears once). When AllowLocalFiles is set, local audio
+// paths that exist on the server are kept; missing/unsupported ones are
+// skipped, so one stale path never fails an otherwise playable config.
+func (e *Extractor) ParseConfigWithOptions(body []byte, opts ParseOptions) (*Result, error) {
 	trimmed := bytes.TrimSpace(body)
 	if len(trimmed) == 0 {
 		return nil, ErrNothingFound
@@ -355,20 +385,37 @@ func (e *Extractor) ParseConfig(body []byte) (*Result, error) {
 		}
 	}
 
-	// Local paths are meaningless on the server: silently drop them.
-	remote := tracks[:0]
-	local := 0
+	playable := make([]model.Track, 0, len(tracks))
+	localDropped, localMissing := 0, 0
 	for _, t := range tracks {
-		if !isHTTPURL(t.SourceURL) {
-			local++
+		if isHTTPURL(t.SourceURL) {
+			playable = append(playable, t)
 			continue
 		}
-		remote = append(remote, t)
+		if !opts.AllowLocalFiles {
+			localDropped++
+			continue
+		}
+		path, err := ResolveLocalAudio(t.SourceURL)
+		if err != nil {
+			localMissing++
+			continue
+		}
+		t.SourceURL = path
+		t.IsDirect = true
+		if t.Source == nil || strings.TrimSpace(*t.Source) == "" {
+			source := "Local"
+			t.Source = &source
+		}
+		playable = append(playable, t)
 	}
-	tracks = remote
+	tracks = playable
 	if len(tracks) == 0 {
-		if local > 0 {
-			return nil, fmt.Errorf("%w: в конфиге только локальные треки — они не поддерживаются в комнатах", ErrNothingFound)
+		switch {
+		case localMissing > 0:
+			return nil, fmt.Errorf("%w: локальные файлы из конфига не найдены на сервере или не являются аудио", ErrNothingFound)
+		case localDropped > 0:
+			return nil, fmt.Errorf("%w: в конфиге только локальные треки — включите локальные файлы при создании комнаты", ErrNothingFound)
 		}
 		return nil, ErrNothingFound
 	}

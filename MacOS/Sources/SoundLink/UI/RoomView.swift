@@ -87,7 +87,7 @@ struct RoomView: View {
                 }
                 .buttonStyle(.plain)
                 .focusEffectDisabled()
-                .help("Перемешать очередь")
+                .help("Перемешать и включить")
             }
         }
         .padding(.horizontal, 24)

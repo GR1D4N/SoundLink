@@ -82,19 +82,14 @@ final class RoomsStore {
     @ObservationIgnored private var reconnectAttempts = 0
     @ObservationIgnored private var reconnectDeadline: Date?
     @ObservationIgnored private weak var playerRef: AudioPlayer?
-    @ObservationIgnored private let defaults = UserDefaults.standard
-    @ObservationIgnored private static let serverFieldKey = "rooms.lastServerURL"
-
-    /// Remembered server address for the create dialog.
-    var lastServerURL: String {
-        get { defaults.string(forKey: Self.serverFieldKey) ?? "" }
-        set { defaults.set(newValue.trimmed, forKey: Self.serverFieldKey) }
-    }
 
     private let roomsURL: URL
     private let saveQueue = DispatchQueue(label: "soundlink.rooms.persist")
 
     init() {
+        // Server addresses are never remembered between sessions; drop the value
+        // that earlier builds kept in UserDefaults.
+        UserDefaults.standard.removeObject(forKey: "rooms.lastServerURL")
         // Support-dir override is shared with the library (dev smoke tests).
         roomsURL = AppPaths.supportDirectory.appendingPathComponent("rooms.json")
         let cfg = URLSessionConfiguration.default
@@ -222,16 +217,31 @@ final class RoomsStore {
         deactivate()
     }
 
-    /// Removes a room from the sidebar; hosts also ask the server to delete it.
-    func forget(_ room: SavedRoom) {
+    /// Removes a room from the sidebar. A host also deletes it on the server
+    /// (that is the whole point of the action), so the request is sent to the
+    /// room's own server with its host token. When that request fails the room
+    /// stays in the list — the token is the only way to delete it later — and
+    /// the error is returned for the caller to show.
+    func forget(_ room: SavedRoom) async -> String? {
         if activeRoomID == room.id { deactivate() }
-        saved.removeAll { $0.id == room.id }
-        persist()
-        if let token = room.hostToken {
-            Task { [weak self] in
-                _ = try? await self?.requestJSON("DELETE", path: "/api/v1/rooms/\(room.id)", token: token)
+        if let token = room.hostToken, !token.isEmpty {
+            do {
+                _ = try await requestJSON(
+                    "DELETE",
+                    path: "/api/v1/rooms/\(room.id)",
+                    serverBase: room.base,
+                    token: token,
+                    timeout: 15
+                )
+            } catch RoomError.notFound {
+                // Already deleted on the server — nothing left to do there.
+            } catch {
+                return error.localizedDescription
             }
         }
+        saved.removeAll { $0.id == room.id }
+        persist()
+        return nil
     }
 
     // MARK: - Create / join
@@ -269,7 +279,6 @@ final class RoomsStore {
         guard let server = Self.normalizeServer(serverRaw) else { throw RoomError.invalidServer }
         isBusy = true
         defer { isBusy = false }
-        lastServerURL = server
 
         let created: [String: Any] = try await requestJSON("POST", path: "/api/v1/rooms", serverBase: server, token: nil, body: [
             "name": name.trimmed.isEmpty ? "Комната" : name.trimmed,
@@ -286,14 +295,9 @@ final class RoomsStore {
             hostToken: hostToken, collaborative: room.collaborative, addedAt: Date(), lastJoinedAt: Date()
         )
 
-        // Remote links: the server parses them (supports playlists/configs).
-        // Local paths are rejected — a room lives on the server and cannot read
-        // this machine's disk (local audio goes through library-playlist uploads).
+        // Remote links: the server parses them (supports playlists/configs and,
+        // when SL_ALLOW_LOCAL_FILES is enabled there, server-local paths).
         for source in sources.map({ $0.trimmed }).filter({ !$0.isEmpty }) {
-            if Self.isLocalPath(source) {
-                lastError = "Локальные пути не поддерживаются в комнатах: «\(source.prefix(40))…»"
-                continue
-            }
             do {
                 _ = try await requestJSON("POST", path: "/api/v1/rooms/\(room.id)/tracks/addURL", serverBase: server, token: hostToken, body: ["url": source])
             } catch let error as RoomError {
@@ -466,14 +470,12 @@ final class RoomsStore {
     func next() { send("next", args: [:]) }
     func previous() { send("prev", args: [:]) }
 
-    /// Shuffles the shared queue on the server. The current track stays at the
-    /// front (if one is playing) and the rest is mixed; a stopped room starts
-    /// playing from the new first entry.
-    ///
-    /// The new order is applied locally right away (so the button always gives
-    /// feedback even if the realtime broadcast is late), then replaced with the
-    /// authoritative order from the server response. A failed request rolls the
-    /// optimistic order back.
+    /// Starts playback from a random queue entry without reordering the shared
+    /// queue (shuffle-and-play): every listener keeps seeing the same list and
+    /// the following tracks continue in that visible order, exactly like local
+    /// playback. The pick is applied locally right away (the button always gives
+    /// feedback) and confirmed by the server; a failed request restores the
+    /// previous transport.
     func shuffle() {
         guard canControl else {
             lastError = RoomError.forbidden.errorDescription
@@ -481,14 +483,21 @@ final class RoomsStore {
         }
         guard let room = activeRoom,
               var snap = snapshot,
-              snap.queue.count > 1 else { return }
-        let previousQueue = snap.queue
+              !snap.queue.isEmpty,
+              let pick = Self.randomShufflePick(snap.queue, avoiding: snap.playback.trackID) else { return }
         let previousPlayback = snap.playback
+        let previousLivePosition = livePosition
 
-        let mixed = Self.shuffledQueue(snap.queue, keepingCurrent: snap.playback.trackID)
-        snap.queue = mixed
+        snap.playback = RoomPlayback(
+            trackID: pick, status: "playing", position: 0,
+            updatedAtMs: Int64(Date().timeIntervalSince1970 * 1000),
+            repeatOne: snap.playback.repeatOne
+        )
         snapshot = snap
-        playerRef?.syncRoomQueue(queueTracks)
+        if let track = queueTracks.first(where: { $0.serverID == pick }) {
+            playerRef?.enterRoomMode()
+            playerRef?.playRoomTrack(track, queue: queueTracks, position: 0, autoPlay: true)
+        }
 
         Task { [weak self] in
             guard let self else { return }
@@ -497,7 +506,7 @@ final class RoomsStore {
                     "POST",
                     path: "/api/v1/rooms/\(room.id)/shuffle",
                     token: room.tokenForControl,
-                    body: [:]
+                    body: ["trackID": pick]
                 )
                 guard self.activeRoomID == room.id else { return }
                 if let queue = resp["queue"] as? [String] {
@@ -511,33 +520,27 @@ final class RoomsStore {
                 }
             } catch {
                 guard self.activeRoomID == room.id else { return }
-                self.snapshot?.queue = previousQueue
-                self.snapshot?.playback = previousPlayback
-                self.playerRef?.syncRoomQueue(self.queueTracks)
+                var restored = previousPlayback
+                if restored.status == "playing" {
+                    restored.position = previousLivePosition
+                    restored.updatedAtMs = Int64(Date().timeIntervalSince1970 * 1000)
+                }
+                self.snapshot?.playback = restored
+                self.applyPlayback(restored, force: true)
                 self.lastError = error.localizedDescription
             }
         }
     }
 
-    /// Mixed order matching the server rule: the current track (when present)
-    /// stays first and the rest is shuffled. With just one other entry there is
-    /// nothing to mix (the server keeps the current track first as well).
-    private static func shuffledQueue(_ queue: [String], keepingCurrent current: String?) -> [String] {
-        guard queue.count > 1 else { return queue }
-        guard let current, queue.contains(current) else {
-            var mixed = queue.shuffled()
-            if mixed == queue, mixed.count > 1 {
-                mixed.swapAt(0, mixed.count - 1)
-            }
-            return mixed
+    /// Random starting point for shuffle-and-play: never the current entry when
+    /// another one exists, so the control visibly does something.
+    private static func randomShufflePick(_ queue: [String], avoiding current: String?) -> String? {
+        guard let first = queue.first else { return nil }
+        guard queue.count > 1 else { return first }
+        if let current, queue.contains(current) {
+            return queue.filter { $0 != current }.randomElement()
         }
-        var rest = queue.filter { $0 != current }
-        let originalRest = rest
-        rest.shuffle()
-        if rest == originalRest, rest.count > 1 {
-            rest.swapAt(0, rest.count - 1)
-        }
-        return [current] + rest
+        return queue.randomElement()
     }
 
     func toggleRepeat() {
@@ -552,10 +555,6 @@ final class RoomsStore {
     func addLink(_ raw: String) {
         let text = raw.trimmed
         guard !text.isEmpty, canControl, let room = activeRoom else { return }
-        if Self.isLocalPath(text) {
-            lastError = "Локальные пути в комнатах не поддерживаются — вставьте ссылку или конфиг .link"
-            return
-        }
         isBusy = true
         Task { [weak self] in
             guard let self else { return }
@@ -570,20 +569,6 @@ final class RoomsStore {
                 self.lastError = error.localizedDescription
             }
         }
-    }
-
-    /// True for inputs the server can never open: local files, folders and
-    /// `file://` links. Rooms only accept remote links and configs; local audio
-    /// reaches a room through the library playlists at creation (uploads).
-    static func isLocalPath(_ raw: String) -> Bool {
-        let text = raw.trimmed.trimmingCharacters(in: CharacterSet(charactersIn: "\"'"))
-        guard !text.isEmpty else { return false }
-        if text.lowercased().hasPrefix("file://") { return true }
-        if text.hasPrefix("/") || text == "~" || text.hasPrefix("~/")
-            || text.hasPrefix("./") || text.hasPrefix("../") {
-            return true
-        }
-        return false
     }
 
     func removeTrack(_ id: UUID) {
@@ -908,6 +893,16 @@ final class RoomsStore {
     /// Projects the authoritative server transport onto the local player.
     private func applyPlayback(_ pb: RoomPlayback, force: Bool) {
         guard let player = playerRef else { return }
+        // The room owns transport controls even when its queue is empty: without
+        // this, a repeat click in an empty room would only flip the local flag
+        // and never reach the server (or other participants).
+        player.enterRoomMode()
+        // Repeat is a room-wide flag independent of the current item, so it is
+        // applied first: the early exits below (empty room, track change) must
+        // not leave everyone else's indicator stale.
+        if pb.repeatOne != player.isRepeatEnabled {
+            player.setRepeatSilently(pb.repeatOne)
+        }
         let targetID = pb.trackID.flatMap { UUID(uuidString: $0) }
         let target = targetID.flatMap { id in snapshot?.tracks.first { $0.id == id } }
 
@@ -923,9 +918,6 @@ final class RoomsStore {
         }
         player.enterRoomMode()
         player.syncRoomQueue(queueTracks)
-        if pb.repeatOne != player.isRepeatEnabled {
-            player.setRepeatSilently(pb.repeatOne)
-        }
         let serverPos = pb.status == "playing" ? livePosition : pb.position
         switch pb.status {
         case "playing":
@@ -1042,7 +1034,11 @@ final class RoomsStore {
         switch http.statusCode {
         case 200..<300: return
         case 404: throw RoomError.notFound
-        case 403: throw RoomError.forbidden
+        case 403:
+            // Preserve the server's explanation (e.g. local files disabled)
+            // instead of a generic "forbidden".
+            let message = (try? JSONSerialization.jsonObject(with: data) as? [String: Any]).flatMap { $0?["message"] as? String }
+            throw RoomError.server(message ?? "Недостаточно прав: комната управляется только хостом")
         case 429: throw RoomError.server("Слишком много запросов — попробуйте позже")
         default:
             let message = (try? JSONSerialization.jsonObject(with: data) as? [String: Any]).flatMap { $0?["message"] as? String }

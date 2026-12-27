@@ -586,48 +586,39 @@ func (r *Room) ReorderQueue(ids []string) error {
 	return nil
 }
 
-// Shuffle randomizes the queue order. The current track (when any) stays at
-// the front so listeners are not interrupted; the rest is mixed. A stopped
-// room starts playing from the new first entry (shuffle-and-play), while a
-// paused one keeps its playhead.
-func (r *Room) Shuffle() error {
+// Shuffle starts playback from a random queue entry without reordering the
+// shared queue (shuffle-and-play). Every listener keeps seeing the same list
+// and the following tracks simply continue in that visible order. `trackID`
+// lets a client start from its optimistic pick; an empty or unknown id falls
+// back to a random entry (never the current one when an alternative exists).
+func (r *Room) Shuffle(trackID string) error {
 	r.mu.Lock()
 	if len(r.d.Room.Queue) == 0 {
 		r.mu.Unlock()
 		return ErrQueueEmpty
 	}
-	current := r.d.Room.Playback.TrackID
-	hasCurrent := current != "" && r.queueIndexLocked(current) >= 0
-	rest := make([]string, 0, len(r.d.Room.Queue))
-	for _, id := range r.d.Room.Queue {
-		if hasCurrent && id == current {
-			continue
+	idx := -1
+	if pick := strings.ToLower(strings.TrimSpace(trackID)); pick != "" {
+		idx = r.queueIndexLocked(pick)
+	}
+	if idx < 0 {
+		n := len(r.d.Room.Queue)
+		current := r.d.Room.Playback.TrackID
+		idx = 0
+		if n > 1 {
+			// Prefer a different entry than the current one so the control
+			// never looks like a no-op.
+			for {
+				idx = randv2.IntN(n)
+				if r.d.Room.Queue[idx] != current {
+					break
+				}
+			}
 		}
-		rest = append(rest, id)
 	}
-	perm := randv2.Perm(len(rest))
-	shuffled := make([]string, len(rest))
-	for i, p := range perm {
-		shuffled[i] = rest[p]
-	}
-	queue := shuffled
-	if hasCurrent {
-		queue = append([]string{current}, shuffled...)
-	}
-	r.d.Room.Queue = queue
-	r.touchLocked()
-	r.d.Revision++
-	r.d.QueueRev++
-	started := false
-	if r.d.Room.Playback.Status == model.StatusStopped {
-		r.setTrackLocked(queue[0], model.StatusPlaying, 0)
-		started = true
-	}
+	r.setTrackLocked(r.d.Room.Queue[idx], model.StatusPlaying, 0)
 	r.mu.Unlock()
-	if r.onQueue != nil {
-		r.onQueue()
-	}
-	if started && r.onState != nil {
+	if r.onState != nil {
 		r.onState()
 	}
 	return nil

@@ -38,6 +38,7 @@ final class LibraryStore {
         didSet {
             if oldValue != selectedPlaylistID {
                 selectedRoomID = nil
+                selectedStreamID = nil
                 clearSelection()
                 clearPlaylistSelection()
                 invalidateViewCache()
@@ -47,6 +48,8 @@ final class LibraryStore {
     /// The room currently open in the content area. Mutually exclusive with the
     /// playlist selection (`selectedPlaylistID`); nil shows the library.
     var selectedRoomID: String?
+    /// The live stream currently open in the content area (listener view).
+    var selectedStreamID: String?
     var searchText: String = "" {
         didSet {
             guard oldValue != searchText else { return }
@@ -584,7 +587,7 @@ final class LibraryStore {
     }
 
     var currentTitle: String {
-        selectedPlaylist?.name ?? "Все треки"
+        selectedPlaylist?.name ?? "ALL TRACK’S"
     }
 
     func track(with id: UUID) -> Track? {
@@ -1400,6 +1403,7 @@ final class LibraryStore {
             togglePlaylistSelection(id)
         } else {
             selectedRoomID = nil
+            selectedStreamID = nil
             clearPlaylistSelection()
             selectedPlaylistID = id
         }
@@ -1413,7 +1417,21 @@ final class LibraryStore {
             // Setting the playlist selection first: its didSet clears any room.
             if selectedPlaylistID != nil { selectedPlaylistID = nil }
         }
+        if id != nil { selectedStreamID = nil }
         selectedRoomID = id
+        if id == nil { selectedStreamID = nil }
+        invalidateViewCache()
+    }
+
+    /// Opens (or closes) the live-stream panel; exclusive with rooms/playlists.
+    func openStream(_ id: String?) {
+        if id != nil {
+            clearSelection()
+            clearPlaylistSelection()
+            if selectedPlaylistID != nil { selectedPlaylistID = nil }
+            selectedRoomID = nil
+        }
+        selectedStreamID = id
         invalidateViewCache()
     }
 

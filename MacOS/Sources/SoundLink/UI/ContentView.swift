@@ -15,6 +15,8 @@ struct ContentView: View {
         Group {
             if store.selectedRoomID != nil {
                 RoomView()
+            } else if store.selectedStreamID != nil {
+                StreamView()
             } else {
                 libraryView
             }

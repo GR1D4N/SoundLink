@@ -1,6 +1,7 @@
 package room
 
 import (
+	"slices"
 	"testing"
 	"time"
 
@@ -78,7 +79,7 @@ func TestNextPrevAndEndOfQueue(t *testing.T) {
 	}
 }
 
-func TestShuffleKeepsCurrentAndQueueComplete(t *testing.T) {
+func TestShuffleStartsRandomTrackAndKeepsQueueOrder(t *testing.T) {
 	r := testRoom(t)
 	r.AddTracks([]model.Track{
 		{Title: "C", SourceURL: "https://example.com/c.mp3", Duration: floatPtr(30), IsDirect: true},
@@ -86,32 +87,31 @@ func TestShuffleKeepsCurrentAndQueueComplete(t *testing.T) {
 	}, true)
 	snap := r.Snapshot()
 	_ = r.Play(snap.Queue[1], 0)
-	if err := r.Shuffle(); err != nil {
+	if err := r.Shuffle(""); err != nil {
 		t.Fatal(err)
 	}
 	after := r.Snapshot()
-	if len(after.Queue) != len(snap.Queue) {
-		t.Fatalf("shuffle changed queue length: %v -> %v", len(snap.Queue), len(after.Queue))
+	if !slices.Equal(after.Queue, snap.Queue) {
+		t.Fatalf("shuffle changed the visible queue order: %v -> %v", snap.Queue, after.Queue)
 	}
-	if after.Queue[0] != snap.Queue[1] {
-		t.Fatalf("shuffle moved the current track off the front: %+v", after.Queue)
+	pb := r.Playback()
+	if pb.Status != model.StatusPlaying {
+		t.Fatalf("shuffle did not start playback: %+v", pb)
 	}
-	if id := r.Playback().TrackID; id != snap.Queue[1] {
-		t.Fatalf("shuffle interrupted playback: %s", id)
+	if pb.TrackID == snap.Queue[1] {
+		t.Fatalf("shuffle kept the current track instead of picking another: %s", pb.TrackID)
 	}
-	seen := map[string]bool{}
-	for _, id := range after.Queue {
-		if seen[id] {
-			t.Fatalf("shuffle duplicated %s: %+v", id, after.Queue)
-		}
-		seen[id] = true
+	if !slices.Contains(snap.Queue, pb.TrackID) {
+		t.Fatalf("shuffle picked a track outside the queue: %s", pb.TrackID)
 	}
-	for _, id := range snap.Queue {
-		if !seen[id] {
-			t.Fatalf("shuffle dropped %s: %+v", id, after.Queue)
-		}
+	// An explicit pick (the client's optimistic choice) is honoured.
+	if err := r.Shuffle(snap.Queue[3]); err != nil {
+		t.Fatal(err)
 	}
-	if err := New("пусто", false, Options{StreamTTL: time.Minute, DataDir: t.TempDir()}).Shuffle(); err != ErrQueueEmpty {
+	if id := r.Playback().TrackID; id != snap.Queue[3] {
+		t.Fatalf("explicit shuffle pick ignored: got %s, want %s", id, snap.Queue[3])
+	}
+	if err := New("пусто", false, Options{StreamTTL: time.Minute, DataDir: t.TempDir()}).Shuffle(""); err != ErrQueueEmpty {
 		t.Fatalf("empty queue shuffle: %v", err)
 	}
 }

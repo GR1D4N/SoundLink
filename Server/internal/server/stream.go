@@ -13,6 +13,7 @@ import (
 	"sync"
 	"time"
 
+	"soundlink/server/internal/extract"
 	"soundlink/server/internal/model"
 	"soundlink/server/internal/room"
 )
@@ -69,6 +70,13 @@ func (p *streamProxy) handleStream(w http.ResponseWriter, r *http.Request) {
 			return
 		}
 		p.serveHLS(w, r, rm, tr, upstream, headers)
+		return
+	}
+
+	// 0) Server-local file: with SL_ALLOW_LOCAL_FILES the host can point at
+	// paths on the server's disk.
+	if p.srv.cfg.AllowLocalFiles && extract.IsLocalSource(tr.SourceURL) {
+		p.serveLocal(w, r, tr)
 		return
 	}
 

@@ -15,11 +15,11 @@ import (
 // extractInBackground parses a remote source without blocking the HTTP/WS
 // caller. Results land in the room through the normal mutation hooks (queue/
 // state broadcast); failures are pushed as `error` messages to room listeners.
-func (s *Server) extractInBackground(rm *room.Room, rawURL string) {
+func (s *Server) extractInBackground(rm *room.Room, rawURL string, allowLocal bool) {
 	go func() {
 		ctx, cancel := context.WithTimeout(context.Background(), 90*time.Second)
 		defer cancel()
-		res, err := s.ex.Extract(ctx, rawURL)
+		res, err := s.ex.ExtractWithOptions(ctx, rawURL, extract.ExtractOptions{AllowLocalFiles: allowLocal})
 		if err != nil {
 			log.Printf("extract %s (%s): %v", rm.ID(), shortenURL(rawURL), err)
 			s.hub.push(rm.ID(), map[string]any{
@@ -61,6 +61,15 @@ func extractUserMessage(err error) string {
 		return "Сервер не смог обработать источник: " + detail
 	case errors.Is(err, extract.ErrUnsupported):
 		return strings.TrimPrefix(err.Error(), "unsupported media format: ")
+	case errors.Is(err, extract.ErrLocalFilesDisabled):
+		return "Локальные файлы не разрешены на этом сервере"
+	case errors.Is(err, extract.ErrLocalFilesHostOnly):
+		return "Локальные файлы может добавлять только хост комнаты"
+	case errors.Is(err, extract.ErrLocalFileNotFound):
+		if detail := errorDetail(err, extract.ErrLocalFileNotFound); detail != "" {
+			return "Локальный файл не найден на сервере: " + detail
+		}
+		return "Локальный файл не найден на сервере"
 	default:
 		return "Не удалось обработать источник"
 	}

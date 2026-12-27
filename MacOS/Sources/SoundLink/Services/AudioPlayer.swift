@@ -77,6 +77,19 @@ final class AudioPlayer {
     @ObservationIgnored var roomStreamResolver: ((Track) async throws -> URL?)?
     private(set) var isRoomMode = false
 
+    // MARK: Live stream mode
+    //
+    // While listening to a live stream the local AVPlayer consumes the server's
+    // relayed ADTS stream. Only pause/resume and the local volume stay active;
+    // pause stops consuming the network stream, resume rejoins the live edge.
+
+    /// Resolves a fresh ticketed URL for the live stream (tickets expire).
+    @ObservationIgnored var liveStreamURLProvider: (() async throws -> URL)?
+    /// Called when the live item fails or ends so the store can rejoin.
+    @ObservationIgnored var liveStreamRecoveryHandler: (() -> Void)?
+    private(set) var isLiveStream = false
+    @ObservationIgnored private var didReportLiveError = false
+
     init() {
         let saved = UserDefaults.standard.object(forKey: "volume") as? Double ?? 0.8
         self.volume = min(max(saved, 0), 1)
@@ -94,8 +107,10 @@ final class AudioPlayer {
 
     func play(track: Track, queue: [Track]) {
         // Starting a library track detaches the room projection (the room
-        // itself stays joined in the sidebar; its clock freezes server-side).
-        if isRoomMode {
+        // itself stays joined in the sidebar; its clock freezes server-side)
+        // and stops live-stream listening.
+        if isRoomMode || isLiveStream {
+            isLiveStream = false
             onLocalUserPlay?()
         }
         streamRetryTrackID = nil
@@ -129,6 +144,11 @@ final class AudioPlayer {
     }
 
     func togglePlayPause() {
+        if isLiveStream {
+            if isLoading { return }
+            if isPlaying { pauseLocal() } else { loadCurrent(autoPlay: true) }
+            return
+        }
         if isRoomMode, let roomCommandHandler {
             roomCommandHandler(.toggle)
             return
@@ -139,6 +159,10 @@ final class AudioPlayer {
     }
 
     func pause() {
+        if isLiveStream {
+            pauseLocal()
+            return
+        }
         if isRoomMode, let roomCommandHandler {
             roomCommandHandler(.pause)
             return
@@ -147,6 +171,12 @@ final class AudioPlayer {
     }
 
     func resume() {
+        if isLiveStream {
+            // Rejoin the live edge with a fresh ticket instead of resuming a
+            // stale buffered position.
+            loadCurrent(autoPlay: true)
+            return
+        }
         if isRoomMode, let roomCommandHandler {
             roomCommandHandler(.resume)
             return
@@ -176,6 +206,7 @@ final class AudioPlayer {
     }
 
     func next() {
+        if isLiveStream { return }
         if isRoomMode, let roomCommandHandler {
             roomCommandHandler(.next)
             return
@@ -190,6 +221,7 @@ final class AudioPlayer {
     }
 
     func previous() {
+        if isLiveStream { return }
         if isRoomMode, let roomCommandHandler {
             roomCommandHandler(.previous)
             return
@@ -208,6 +240,7 @@ final class AudioPlayer {
     }
 
     func seek(to seconds: Double) {
+        if isLiveStream { return }
         if isRoomMode, let roomCommandHandler {
             roomCommandHandler(.seek(seconds))
             return
@@ -226,6 +259,7 @@ final class AudioPlayer {
     }
 
     func toggleRepeat() {
+        if isLiveStream { return }
         if isRoomMode, let roomCommandHandler {
             roomCommandHandler(.toggleRepeat)
             return
@@ -305,6 +339,45 @@ final class AudioPlayer {
     /// Applies a server position without echoing a command back.
     func syncPosition(_ seconds: Double) {
         seekLocal(to: seconds)
+    }
+
+    // MARK: - Live stream playback (listener side)
+
+    /// Loads the server's live relay as the current item. The synthetic track
+    /// carries only the display title; the real URL is resolved on every load
+    /// through `liveStreamURLProvider` (tickets are short-lived).
+    func playLiveStream(title: String, artist: String) {
+        let wasLive = isLiveStream
+        if isRoomMode {
+            isRoomMode = false
+            isLiveStream = true
+            // Detach the room projection without treating this as local playback.
+            onLocalUserPlay?()
+        }
+        isLiveStream = true
+        if !wasLive { didReportLiveError = false }
+        streamRetryTrackID = nil
+        streamRetryAttempts = 0
+        resumeAfterReload = nil
+        let placeholder = Track(
+            title: title,
+            artist: artist,
+            sourceURL: "stream://live/\(UUID().uuidString)",
+            source: "Stream",
+            isDirect: true
+        )
+        currentTrack = placeholder
+        queue = [placeholder]
+        queueIndex = 0
+        loadCurrent(autoPlay: true)
+    }
+
+    /// Leaves live-stream mode and clears the item.
+    func exitLiveStreamMode() {
+        isLiveStream = false
+        stop()
+        queue = []
+        queueIndex = 0
     }
 
     private func pauseLocal() {
@@ -411,8 +484,13 @@ final class AudioPlayer {
                 // Superseded by another load.
             } catch {
                 guard !Task.isCancelled, self.currentTrack?.id == trackID else { return }
-                let info = PlaybackErrorDescriber.describe(error: error, track: track)
-                self.fail(message: info.message, error: error)
+                let message: String
+                if let streamError = error as? StreamError {
+                    message = streamError.errorDescription ?? "Ошибка трансляции"
+                } else {
+                    message = PlaybackErrorDescriber.describe(error: error, track: track).message
+                }
+                self.fail(message: message, error: error)
             }
         }
     }
@@ -425,6 +503,10 @@ final class AudioPlayer {
     }
 
     private func resolveURL(for track: Track) async throws -> URL {
+        // Live streams always resolve a fresh ticketed relay URL.
+        if isLiveStream, let provider = liveStreamURLProvider {
+            return try await provider()
+        }
         // Room tracks always stream through the server's ticketed proxy; the
         // resolver returns nil for library tracks.
         if let roomStreamResolver, let roomURL = try await roomStreamResolver(track) {
@@ -519,6 +601,7 @@ final class AudioPlayer {
                 switch status {
                 case .readyToPlay:
                     self.isLoading = false
+                    if self.isLiveStream { self.didReportLiveError = false }
                     self.adoptItemDurationIfNeeded(item)
                     if let target = self.resumeAfterReload {
                         self.resumeAfterReload = nil
@@ -613,6 +696,30 @@ final class AudioPlayer {
             updateNowPlaying()
             return
         }
+        if isLiveStream {
+            if let streamError = error as? StreamError {
+                switch streamError {
+                case .waitingForLive, .waitingForAudio:
+                    // Silence while the streamer has no audio; retry later
+                    // without a scary playback error.
+                    liveStreamRecoveryHandler?()
+                    return
+                case .notFound:
+                    errorMessage = "Трансляция завершена"
+                    updateNowPlaying()
+                    return
+                default:
+                    break
+                }
+            }
+            if !didReportLiveError {
+                didReportLiveError = true
+                errorMessage = message
+                updateNowPlaying()
+            }
+            liveStreamRecoveryHandler?()
+            return
+        }
         if queueIndex + 1 < queue.count {
             let skippedTitle = failedTrack?.displayTitle ?? "трек"
             queueIndex += 1
@@ -667,6 +774,11 @@ final class AudioPlayer {
         // In a room the server transport owns track advancement: the room's
         // tick moves everyone on; locally we just hold until the state arrives.
         if isRoomMode { return }
+        // A live stream has no "end": the relay closed, so rejoin.
+        if isLiveStream {
+            liveStreamRecoveryHandler?()
+            return
+        }
 
         if isRepeatEnabled {
             currentTime = 0

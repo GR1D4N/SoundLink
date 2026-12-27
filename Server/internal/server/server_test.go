@@ -8,6 +8,7 @@ import (
 	"net/http"
 	"net/http/httptest"
 	"os"
+	"path/filepath"
 	"strings"
 	"testing"
 	"time"
@@ -27,6 +28,10 @@ type testEnv struct {
 }
 
 func newTestEnv(t *testing.T) *testEnv {
+	return newTestEnvWithLocalFiles(t, true)
+}
+
+func newTestEnvWithLocalFiles(t *testing.T, allowLocal bool) *testEnv {
 	t.Helper()
 	audio := make([]byte, 100_000)
 	for i := range audio {
@@ -53,6 +58,7 @@ func newTestEnv(t *testing.T) *testEnv {
 		DataDir: dataDir, Secret: secret,
 		IdleTTL: time.Hour, TicketTTL: 5 * time.Minute, StreamTTL: time.Minute,
 		TLSMode: config.TLSOff, CORSOrigin: "*", MaxUploadMB: 5, MaxPlaylist: 50,
+		AllowLocalFiles: allowLocal,
 	}
 	mgr := room.NewManager(room.ManagerOptions{
 		DataDir: dataDir, IdleTTL: cfg.IdleTTL, StreamTTL: cfg.StreamTTL,
@@ -499,5 +505,88 @@ func TestRemoveTrackAndReorder(t *testing.T) {
 	pb := roomBody["room"].(map[string]any)["playback"].(map[string]any)
 	if pb["trackID"] == ids[2] {
 		t.Fatalf("removed track still current: %+v", pb)
+	}
+}
+
+func TestLocalFilesImportsConfigAndServesAudio(t *testing.T) {
+	e := newTestEnv(t)
+	dir := t.TempDir()
+	payload := bytes.Repeat([]byte("LOCAL-AUDIO-"), 2048)
+	song := filepath.Join(dir, "song.mp3")
+	if err := os.WriteFile(song, payload, 0o600); err != nil {
+		t.Fatal(err)
+	}
+	cfgPath := filepath.Join(dir, "mix.link")
+	cfg := `{"format":"soundlink","version":1,"tracks":[
+	  {"id":"l1","title":"Local Song","sourceURL":"` + song + `","source":"Local","isDirect":true}
+	]}`
+	if err := os.WriteFile(cfgPath, []byte(cfg), 0o600); err != nil {
+		t.Fatal(err)
+	}
+
+	// SL_ALLOW_LOCAL_FILES is the only opt-in; a regular room works.
+	id, host, _, _ := e.createRoom("Local", true)
+
+	// Importing a config whose tracks point at server-local paths must succeed.
+	if resp, body := e.do("POST", "/api/v1/rooms/"+id+"/tracks/addURL", host, map[string]any{"url": cfgPath}); resp.StatusCode != http.StatusAccepted {
+		t.Fatalf("local config addURL: %d %+v", resp.StatusCode, body)
+	}
+	var trackID string
+	deadline := time.Now().Add(5 * time.Second)
+	for trackID == "" {
+		_, roomBody := e.do("GET", "/api/v1/rooms/"+id, host, nil)
+		room := roomBody["room"].(map[string]any)
+		q, _ := room["queue"].([]any)
+		if len(q) > 0 {
+			trackID = q[0].(string)
+			break
+		}
+		if time.Now().After(deadline) {
+			t.Fatal("local config never landed in the queue")
+		}
+		time.Sleep(20 * time.Millisecond)
+	}
+
+	// The proxy serves the file with Range support, just like uploads.
+	_, ticket := e.do("GET", "/api/v1/rooms/"+id+"/ticket?trackID="+trackID, host, nil)
+	urlPath := ticket["url"].(string)
+	hresp, err := http.Get(e.srv.URL + urlPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	got, _ := io.ReadAll(hresp.Body)
+	hresp.Body.Close()
+	if hresp.StatusCode != http.StatusOK || !bytes.Equal(got, payload) {
+		t.Fatalf("local file fetch: %d (%d bytes)", hresp.StatusCode, len(got))
+	}
+	req, _ := http.NewRequest("GET", e.srv.URL+urlPath, nil)
+	req.Header.Set("Range", "bytes=10-19")
+	rresp, err := http.DefaultClient.Do(req)
+	if err != nil {
+		t.Fatal(err)
+	}
+	part, _ := io.ReadAll(rresp.Body)
+	rresp.Body.Close()
+	if rresp.StatusCode != http.StatusPartialContent || !bytes.Equal(part, payload[10:20]) {
+		t.Fatalf("local file range: %d %q", rresp.StatusCode, part)
+	}
+
+	// Guests cannot use local paths even in a collaborative room.
+	guest := e.guestOf(id)
+	if resp, _ := e.do("POST", "/api/v1/rooms/"+id+"/tracks/addURL", guest, map[string]any{"url": song}); resp.StatusCode != http.StatusForbidden {
+		t.Fatalf("guest local path: %d", resp.StatusCode)
+	}
+}
+
+func TestLocalFilesDisabledByDefaultFlag(t *testing.T) {
+	e := newTestEnvWithLocalFiles(t, false)
+	dir := t.TempDir()
+	song := filepath.Join(dir, "song.mp3")
+	if err := os.WriteFile(song, []byte("audio"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	id, host, _, _ := e.createRoom("NoLocal", true)
+	if resp, _ := e.do("POST", "/api/v1/rooms/"+id+"/tracks/addURL", host, map[string]any{"url": song}); resp.StatusCode != http.StatusForbidden {
+		t.Fatalf("local path with SL_ALLOW_LOCAL_FILES off: %d", resp.StatusCode)
 	}
 }

@@ -242,9 +242,9 @@ enum DropHandler {
 struct SidebarView: View {
     @Environment(LibraryStore.self) private var store
     @Environment(RoomsStore.self) private var rooms
+    @Environment(StreamsStore.self) private var streams
 
     @State private var showNewPlaylist = false
-    @State private var newPlaylistName = ""
     @State private var showRoomCreate = false
 
     var body: some View {
@@ -252,13 +252,15 @@ struct SidebarView: View {
             ScrollView {
                 VStack(alignment: .leading, spacing: 2) {
                     sectionLabel("Библиотека")
+                        .frame(maxWidth: .infinity, alignment: .center)
 
                     SidebarItem(
                         icon: "music.note.list",
-                        title: "Все треки",
+                        title: "ALL TRACK’S",
                         count: store.library.tracks.count,
-                        isSelected: store.selectedPlaylistID == nil && store.selectedRoomID == nil
+                        isSelected: store.selectedPlaylistID == nil && store.selectedRoomID == nil && store.selectedStreamID == nil
                     ) {
+                        streams.leaveActive()
                         store.openRoom(nil)
                         store.clearPlaylistSelection()
                         store.selectedPlaylistID = nil
@@ -273,10 +275,9 @@ struct SidebarView: View {
                     }
 
                     HStack {
-                        sectionLabel("Плейлисты")
+                        sectionLabel("Playlist’s")
                         Spacer()
                         Button {
-                            newPlaylistName = ""
                             showNewPlaylist = true
                         } label: {
                             Image(systemName: "plus")
@@ -298,14 +299,7 @@ struct SidebarView: View {
                             .padding(.bottom, 4)
                     }
 
-                    if store.library.playlists.isEmpty {
-                        Text("Пока пусто. Создайте плейлист,\nчтобы группировать треки.")
-                            .font(.system(size: 12))
-                            .foregroundStyle(Theme.textTertiary)
-                            .lineSpacing(2)
-                            .padding(.horizontal, 10)
-                            .padding(.top, 8)
-                    } else {
+                    if !store.library.playlists.isEmpty {
                         ForEach(store.library.playlists) { playlist in
                             PlaylistSidebarRow(playlist: playlist)
                         }
@@ -333,16 +327,37 @@ struct SidebarView: View {
                     }
                     .padding(.top, 18)
 
-                    if rooms.saved.isEmpty {
-                        Text("Создайте комнату или вставьте\nссылку-приглашение в строку сверху — и музыка заиграет для всех.")
-                            .font(.system(size: 12))
-                            .foregroundStyle(Theme.textTertiary)
-                            .lineSpacing(2)
-                            .padding(.horizontal, 10)
-                            .padding(.top, 8)
-                    } else {
+                    if !rooms.saved.isEmpty {
                         ForEach(rooms.saved) { room in
                             RoomSidebarRow(room: room)
+                        }
+                        .padding(.top, 2)
+                    }
+
+                    // MARK: STREAM’S
+
+                    HStack {
+                        sectionLabel("STREAM’S")
+                        Spacer()
+                        Button {
+                            streams.presentCreate()
+                        } label: {
+                            Image(systemName: "plus")
+                                .font(.system(size: 11, weight: .bold))
+                                .foregroundStyle(Theme.text.opacity(0.9))
+                                .frame(width: 24, height: 24)
+                                .glassCircle(interactive: true)
+                                .contentShape(Circle())
+                        }
+                        .buttonStyle(.plain)
+                        .focusEffectDisabled()
+                        .help("Новая трансляция")
+                    }
+                    .padding(.top, 18)
+
+                    if !streams.saved.isEmpty {
+                        ForEach(streams.saved) { stream in
+                            StreamSidebarRow(stream: stream)
                         }
                         .padding(.top, 2)
                     }
@@ -353,14 +368,10 @@ struct SidebarView: View {
                 .frame(minHeight: geo.size.height, alignment: .top)
             }
         }
-        .alert("Новый плейлист", isPresented: $showNewPlaylist) {
-            TextField("Название", text: $newPlaylistName)
-            Button("Создать") {
-                store.createPlaylist(named: newPlaylistName)
-            }
-            Button("Отмена", role: .cancel) {}
-        } message: {
-            Text("Введите название плейлиста")
+        .sheet(isPresented: $showNewPlaylist) {
+            PlaylistCreateView()
+                .environment(store)
+                .presentationBackground(Color.black)
         }
         .sheet(isPresented: $showRoomCreate) {
             RoomCreateView()
@@ -487,6 +498,7 @@ struct SidebarItem: View {
 
 struct PlaylistSidebarRow: View {
     @Environment(LibraryStore.self) private var store
+    @Environment(StreamsStore.self) private var streams
     let playlist: Playlist
 
     @State private var hovering = false
@@ -577,6 +589,7 @@ struct PlaylistSidebarRow: View {
             // playlist alone and make sure Esc reaches the window key monitor.
             NSApp.keyWindow?.makeFirstResponder(nil)
         }
+        if !shift { streams.leaveActive() }
         store.handlePlaylistClick(playlist.id, toggleSelection: shift)
     }
 
@@ -587,6 +600,7 @@ struct PlaylistSidebarRow: View {
 struct RoomSidebarRow: View {
     @Environment(LibraryStore.self) private var store
     @Environment(RoomsStore.self) private var rooms
+    @Environment(StreamsStore.self) private var streams
     let room: SavedRoom
 
     @State private var hovering = false
@@ -645,14 +659,28 @@ struct RoomSidebarRow: View {
                 Label("Переподключиться", systemImage: "arrow.clockwise")
             }
             Divider()
-            Button("Забыть комнату", role: .destructive) {
-                rooms.forget(room)
-                if store.selectedRoomID == room.id { store.openRoom(nil) }
+            if room.hostToken != nil {
+                Button("Удалить комнату", role: .destructive) {
+                    if store.selectedRoomID == room.id { store.openRoom(nil) }
+                    Task {
+                        if let failure = await rooms.forget(room) {
+                            store.showToast("Не удалось удалить комнату на сервере: \(failure)", error: true)
+                        } else {
+                            store.showToast("Комната удалена на сервере")
+                        }
+                    }
+                }
+            } else {
+                Button("Забыть комнату", role: .destructive) {
+                    if store.selectedRoomID == room.id { store.openRoom(nil) }
+                    Task { _ = await rooms.forget(room) }
+                }
             }
         }
     }
 
     private func open() {
+        streams.leaveActive()
         store.openRoom(room.id)
         if rooms.activeRoomID != room.id {
             var updated = room
@@ -662,5 +690,106 @@ struct RoomSidebarRow: View {
             // Auto-retries are bounded; clicking the room retries immediately.
             rooms.reconnect()
         }
+    }
+}
+
+/// Sidebar row of a live stream: highlights the broadcaster's control room and
+/// the stream currently playing, with invite/leave/end actions in the menu.
+struct StreamSidebarRow: View {
+    @Environment(LibraryStore.self) private var store
+    @Environment(StreamsStore.self) private var streams
+    let stream: SavedStream
+
+    @State private var hovering = false
+
+    private var isSelected: Bool {
+        store.selectedStreamID == stream.id || streams.controlStreamID == stream.id
+    }
+
+    private var isLive: Bool {
+        if streams.controlStreamID == stream.id || streams.activeStreamID == stream.id {
+            return streams.live
+        }
+        return false
+    }
+
+    var body: some View {
+        Button {
+            open()
+        } label: {
+            HStack(spacing: 9) {
+                Image(systemName: stream.isHost ? "dot.radiowaves.left.and.right" : "headphones")
+                    .font(.system(size: 12, weight: .semibold))
+                    .foregroundStyle(isSelected || isLive ? Theme.accent : Theme.textSecondary)
+                    .frame(width: 16)
+                Text(stream.name)
+                    .font(.system(size: 13, weight: isSelected ? .semibold : .medium))
+                    .foregroundStyle(isSelected ? Theme.text : Theme.textSecondary)
+                    .lineLimit(1)
+                Spacer(minLength: 4)
+                if isLive {
+                    Circle()
+                        .fill(Theme.success)
+                        .frame(width: 6, height: 6)
+                }
+            }
+            .padding(.horizontal, 10)
+            .frame(height: 36)
+            .background(
+                RoundedRectangle(cornerRadius: 11, style: .continuous)
+                    .fill(isSelected ? Theme.accentSoft : (hovering ? Theme.hover : Color.clear))
+            )
+            .overlay(
+                RoundedRectangle(cornerRadius: 11, style: .continuous)
+                    .stroke(isSelected ? Theme.accent.opacity(0.55) : Color.clear, lineWidth: 0.8)
+            )
+            .contentShape(Rectangle())
+        }
+        .buttonStyle(.plain)
+        .focusEffectDisabled()
+        .onHover { hovering = $0 }
+        .contextMenu {
+            Button {
+                NSPasteboard.general.clearContents()
+                NSPasteboard.general.setString(stream.shareURL, forType: .string)
+                store.showToast("Ссылка на трансляцию скопирована")
+            } label: {
+                Label("Скопировать ссылку", systemImage: "link")
+            }
+            if stream.isHost {
+                Button {
+                    open()
+                } label: {
+                    Label("Окно управления", systemImage: "slider.horizontal.3")
+                }
+            }
+            Divider()
+            if stream.isHost {
+                Button("Закончить трансляцию", role: .destructive) {
+                    if store.selectedStreamID == stream.id { store.openStream(nil) }
+                    Task {
+                        if let failure = await streams.stopBroadcast(id: stream.id) {
+                            store.showToast("Трансляция завершена локально, сервер вернул ошибку: \(failure)", error: true)
+                        } else {
+                            store.showToast("Трансляция завершена, комната удалена")
+                        }
+                    }
+                }
+            } else {
+                Button("Выход") {
+                    if store.selectedStreamID == stream.id { store.openStream(nil) }
+                    Task { _ = await streams.forget(stream) }
+                }
+            }
+        }
+    }
+
+    private func open() {
+        if stream.isHost {
+            streams.open(stream)
+            return
+        }
+        store.openStream(stream.id)
+        streams.open(stream)
     }
 }

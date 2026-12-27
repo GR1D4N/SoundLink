@@ -16,8 +16,13 @@ struct RoomCreateView: View {
     @State private var creating = false
     @State private var errorMessage: String?
     @State private var serverChecking = false
-    @State private var serverInfo: String?
+    @State private var serverStatus: ServerStatus?
     @State private var createdShareURL: String?
+
+    private struct ServerStatus {
+        let text: String
+        let isSuccess: Bool
+    }
 
     var body: some View {
         VStack(spacing: 0) {
@@ -31,7 +36,9 @@ struct RoomCreateView: View {
                         nameSection
                         serverSection
                         sourcesSection
-                        playlistsSection
+                        if !store.library.playlists.isEmpty {
+                            playlistsSection
+                        }
                         accessSection
                         if let errorMessage {
                             Label(errorMessage, systemImage: "exclamationmark.triangle.fill")
@@ -47,7 +54,7 @@ struct RoomCreateView: View {
         }
         .frame(width: 560, height: 640)
         .background(Color.black)
-        .onAppear { server = rooms.lastServerURL }
+        .onChange(of: server) { _, _ in serverStatus = nil }
     }
 
     private var header: some View {
@@ -61,9 +68,6 @@ struct RoomCreateView: View {
                 Text("Новая комната")
                     .font(.system(size: 16, weight: .bold, design: .rounded))
                     .foregroundStyle(Theme.text)
-                Text("Общий плейлист и синхронное воспроизведение")
-                    .font(.system(size: 12))
-                    .foregroundStyle(Theme.textSecondary)
             }
             Spacer()
         }
@@ -74,21 +78,18 @@ struct RoomCreateView: View {
     // MARK: - Sections
 
     private var nameSection: some View {
-        VStack(alignment: .leading, spacing: 8) {
-            fieldLabel("Название комнаты")
-            TextField("Вечерний микс", text: $name)
-                .textFieldStyle(.plain)
-                .font(.system(size: 13.5))
-                .foregroundStyle(Theme.text)
-                .padding(.horizontal, 14)
-                .frame(height: 40)
-                .insetField(11)
-        }
+        TextField("название комнаты", text: $name)
+            .textFieldStyle(.plain)
+            .font(.system(size: 13.5))
+            .foregroundStyle(Theme.text)
+            .padding(.horizontal, 14)
+            .frame(height: 40)
+            .insetField(11)
     }
 
     private var serverSection: some View {
         VStack(alignment: .leading, spacing: 8) {
-            fieldLabel("Сервер", hint: "адрес SoundLink-сервера, куда попадёт комната")
+            fieldLabel("SoundLink сервер")
             HStack(spacing: 8) {
                 TextField("https://soundlink.example.com", text: $server)
                     .textFieldStyle(.plain)
@@ -114,17 +115,18 @@ struct RoomCreateView: View {
                 .buttonStyle(.plain)
                 .help("Проверить сервер")
             }
-            if let serverInfo {
-                Text(serverInfo)
+            if let status = serverStatus {
+                Text(status.text)
                     .font(.system(size: 11.5, weight: .medium))
-                    .foregroundStyle(Theme.success)
+                    .foregroundStyle(status.isSuccess ? Theme.success : Theme.danger)
+                    .fixedSize(horizontal: false, vertical: true)
             }
         }
     }
 
     private var sourcesSection: some View {
         VStack(alignment: .leading, spacing: 8) {
-            fieldLabel("Источники музыки", hint: "ссылки на треки, плейлисты и конфиги .link — по одной в строке; локальные пути не поддерживаются")
+            fieldLabel("Источники", hint: "ссылки - по одной в строке")
             TextEditor(text: $sources)
                 .font(.system(size: 13))
                 .foregroundStyle(Theme.text)
@@ -138,21 +140,14 @@ struct RoomCreateView: View {
 
     private var playlistsSection: some View {
         VStack(alignment: .leading, spacing: 8) {
-            fieldLabel("Локальные плейлисты", hint: "треки выбранных плейлистов загрузятся в комнату")
-            if store.library.playlists.isEmpty {
-                Text("Плейлистов пока нет — добавьте треки в библиотеку")
-                    .font(.system(size: 12))
-                    .foregroundStyle(Theme.textTertiary)
-                    .padding(.vertical, 6)
-            } else {
-                VStack(spacing: 6) {
-                    ForEach(store.library.playlists) { playlist in
-                        playlistRow(playlist)
-                    }
+            fieldLabel("Локальные плейлисты")
+            VStack(spacing: 6) {
+                ForEach(store.library.playlists) { playlist in
+                    playlistRow(playlist)
                 }
-                .padding(10)
-                .insetField(12)
             }
+            .padding(10)
+            .insetField(12)
         }
     }
 
@@ -188,26 +183,22 @@ struct RoomCreateView: View {
     }
 
     private var accessSection: some View {
-        VStack(alignment: .leading, spacing: 10) {
+        VStack(alignment: .leading, spacing: 8) {
             fieldLabel("Настройки доступа")
             Toggle(isOn: $collaborative) {
-                VStack(alignment: .leading, spacing: 2) {
-                    Text("Общий доступ")
-                        .font(.system(size: 13.5, weight: .semibold))
-                        .foregroundStyle(Theme.text)
-                    Text(collaborative
-                         ? "Любой участник со ссылкой может добавлять треки, переключать и перематывать"
-                         : "Управляет только создатель (host token), остальные — только слушают")
-                        .font(.system(size: 11.5))
-                        .foregroundStyle(Theme.textSecondary)
-                        .fixedSize(horizontal: false, vertical: true)
-                }
+                Text("Общий доступ")
+                    .font(.system(size: 13.5, weight: .semibold))
+                    .foregroundStyle(Theme.text)
+                    .frame(maxWidth: .infinity, alignment: .leading)
             }
             .toggleStyle(.switch)
             .tint(Theme.accentStrong)
+            .padding(.horizontal, 14)
+            .frame(height: 46)
+            .frame(maxWidth: .infinity)
+            .insetField(12)
         }
-        .padding(14)
-        .insetField(12)
+        .frame(maxWidth: .infinity, alignment: .leading)
     }
 
     private func createdPanel(_ share: String) -> some View {
@@ -295,14 +286,16 @@ struct RoomCreateView: View {
     private func checkServer() {
         let base = server
         serverChecking = true
-        errorMessage = nil
+        serverStatus = nil
         Task {
             do {
                 let info = try await rooms.probeServer(base)
-                serverInfo = "OK: \(info["name"] as? String ?? "SoundLink Server") v\(info["version"] as? String ?? "?")"
+                serverStatus = ServerStatus(
+                    text: "OK: \(info["name"] as? String ?? "SoundLink Server") v\(info["version"] as? String ?? "?")",
+                    isSuccess: true
+                )
             } catch {
-                serverInfo = nil
-                errorMessage = error.localizedDescription
+                serverStatus = ServerStatus(text: error.localizedDescription, isSuccess: false)
             }
             serverChecking = false
         }
@@ -311,19 +304,15 @@ struct RoomCreateView: View {
     private func create() {
         creating = true
         errorMessage = nil
-        // Rooms live on the server: local paths/files cannot be opened there.
+        // Rooms live on the server; local paths are accepted only when the
+        // server itself was started with SL_ALLOW_LOCAL_FILES.
         let sourceList = sources.split(whereSeparator: \.isNewline)
             .map { String($0).trimmed }
             .filter { !$0.isEmpty }
-        if let local = sourceList.first(where: RoomsStore.isLocalPath) {
-            errorMessage = "Локальные пути не поддерживаются в комнатах: «\(local)». Вставьте ссылку или конфиг .link"
-            creating = false
-            return
-        }
         let pickedPlaylists = store.library.playlists.filter { selectedPlaylists.contains($0.id) }
         let idMap = Dictionary(uniqueKeysWithValues: store.library.tracks.map { ($0.id, $0) })
         var localTracks: [Track] = []
-        var localFiles: [UUID: URL] = [:]
+        var localFileURLs: [UUID: URL] = [:]
         var skippedLocal = 0
         for playlist in pickedPlaylists {
             for trackID in playlist.trackIDs {
@@ -331,7 +320,7 @@ struct RoomCreateView: View {
                 if LibraryStore.isLocalTrack(track) {
                     if let file = LibraryStore.localFileURL(for: track),
                        LibraryStore.localFileExists(track) {
-                        localFiles[track.id] = file
+                        localFileURLs[track.id] = file
                         localTracks.append(track)
                     } else {
                         skippedLocal += 1
@@ -349,7 +338,7 @@ struct RoomCreateView: View {
                     collaborative: collaborative,
                     sources: sourceList,
                     localTracks: localTracks,
-                    localFiles: localFiles,
+                    localFiles: localFileURLs,
                     library: store
                 )
                 if let storeError = rooms.lastError {

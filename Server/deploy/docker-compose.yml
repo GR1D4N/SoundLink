@@ -17,8 +17,12 @@ services:
       SL_TICKET_TTL: 15m
       SL_MAX_UPLOAD_MB: 100
       SL_CREATE_PER_HOUR: 12
+      # Local files for trusted installs only: mount the music folder below and
+      # uncomment to let room hosts read it (server-wide, no per-room switch).
+      # SL_ALLOW_LOCAL_FILES: "1"
     volumes:
       - soundlink-data:/data
+      # - /path/to/music:/music:ro
     networks: [soundlink]
     healthcheck:
       test: ["CMD", "wget", "-qO-", "http://127.0.0.1:8090/healthz"]

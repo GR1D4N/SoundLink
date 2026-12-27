@@ -1,8 +1,17 @@
 import SwiftUI
 
+/// Shared geometry of the floating player bar so content can reserve exactly
+/// the right amount of space above it.
+enum PlayerBarLayout {
+    static let height: CGFloat = 88
+    static let bottomMargin: CGFloat = 12
+    static var overlayHeight: CGFloat { height + bottomMargin }
+}
+
 struct PlayerBar: View {
     @Environment(AudioPlayer.self) private var player
     @Environment(RoomsStore.self) private var rooms
+    @Environment(StreamsStore.self) private var streams
 
     /// Listener-only room: the bottom panel keeps just the track timer, the
     /// local volume slider and the local mute toggle. Everything that would
@@ -10,6 +19,11 @@ struct PlayerBar: View {
     /// hidden. Mute/volume never leave the machine.
     private var isRoomLocked: Bool {
         rooms.activeRoomID != nil && !rooms.canControl
+    }
+
+    /// Live-stream listening: only pause/resume and the local volume remain.
+    private var isLiveListening: Bool {
+        streams.listeningStreamID != nil
     }
 
     var body: some View {
@@ -22,7 +36,10 @@ struct PlayerBar: View {
             Spacer(minLength: 0)
 
             VStack(spacing: 4) {
-                if isRoomLocked {
+                if isLiveListening {
+                    // Live stream: only the local volume control remains.
+                    EmptyView()
+                } else if isRoomLocked {
                     LockedProgressRow()
                 } else {
                     controlsRow
@@ -37,7 +54,7 @@ struct PlayerBar: View {
                 .frame(width: 140, alignment: .trailing)
         }
         .padding(.horizontal, 22)
-        .frame(height: 88)
+        .frame(height: PlayerBarLayout.height)
     }
 
     // MARK: - Left: current track
@@ -57,7 +74,13 @@ struct PlayerBar: View {
                             .font(.system(size: 12))
                             .foregroundStyle(Theme.textSecondary)
                             .lineLimit(1)
-                        if let label = track.sourceLabel {
+                        if isLiveListening {
+                            Text("LIVE")
+                                .font(.system(size: 11, weight: .bold))
+                                .foregroundStyle(Theme.accent)
+                                .lineLimit(1)
+                                .fixedSize()
+                        } else if let label = track.sourceLabel {
                             // Plain text in the artist style, aligned with the track card —
                             // no capsule background.
                             Text(label)

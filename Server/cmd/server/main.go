@@ -131,7 +131,8 @@ func main() {
 	shutdownCtx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
 	defer cancel()
 	_ = httpSrv.Shutdown(shutdownCtx)
-	mgr.Stop() // flushes all rooms to disk
+	srv.ShutdownStreams() // live rooms are ephemeral: wipe them on shutdown
+	mgr.Stop()            // flushes all rooms to disk
 	log.Printf("bye")
 }
 

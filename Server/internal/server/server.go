@@ -19,14 +19,18 @@ import (
 	"soundlink/server/internal/extract"
 	"soundlink/server/internal/model"
 	"soundlink/server/internal/room"
+	"soundlink/server/internal/stream"
 )
 
 type Server struct {
-	cfg *config.Config
-	mgr *room.Manager
-	ex  *extract.Extractor
-	hub *Hub
-	sm  *streamProxy
+	cfg     *config.Config
+	mgr     *room.Manager
+	stm     *stream.Manager
+	ex      *extract.Extractor
+	hub     *Hub
+	chatHub *chatHub
+	sm      *streamProxy
+	live    *liveHub
 
 	startTime      time.Time
 	createLimiter  *rateLimiter
@@ -38,13 +42,19 @@ func New(cfg *config.Config, mgr *room.Manager, ex *extract.Extractor) *Server {
 	s := &Server{
 		cfg:            cfg,
 		mgr:            mgr,
+		stm:            stream.NewManager(stream.Options{DataDir: cfg.DataDir, Secret: cfg.Secret, TicketTTL: cfg.TicketTTL}),
 		ex:             ex,
 		startTime:      time.Now(),
 		createLimiter:  newRateLimiter(cfg.CreatePerHr, time.Hour),
 		extractLimiter: newRateLimiter(cfg.ExtractPerMn, time.Minute),
 	}
 	s.hub = newHub(s)
+	s.chatHub = newChatHub(s)
 	s.sm = newStreamProxy(s)
+	s.live = newLiveHub(s)
+	if err := s.stm.Load(); err != nil {
+		log.Printf("load streams: %v", err)
+	}
 	mgr.OnState = s.hub.broadcastState
 	mgr.OnQueue = s.hub.broadcastQueue
 	return s
@@ -67,7 +77,24 @@ func (s *Server) Handler() http.Handler {
 	mux.HandleFunc("GET /api/v1/rooms/{id}/ws", s.handleWS)
 	mux.HandleFunc("GET /stream/{id}/{trackID}", s.sm.handleStream)
 	mux.HandleFunc("GET /stream/{id}/{trackID}/uri", s.sm.handleHLSURI)
+	mux.HandleFunc("GET /stream/{id}/live", s.live.handleLive)
 	mux.HandleFunc("GET /r/{id}", s.handleLanding)
+	mux.HandleFunc("GET /s/{id}", s.handleStreamLanding)
+	mux.HandleFunc("GET /j/{id}", s.handleUniversalLanding)
+
+	// Live streams: ephemeral broadcast rooms with audio relay and chat.
+	mux.HandleFunc("GET /api/v1/link", s.handleServerLink)
+	mux.HandleFunc("POST /api/v1/streams", s.handleCreateStream)
+	mux.HandleFunc("GET /api/v1/streams/{id}", s.handleGetStream)
+	mux.HandleFunc("DELETE /api/v1/streams/{id}", s.handleStopStream)
+	mux.HandleFunc("POST /api/v1/streams/{id}/stop", s.handleStopStream)
+	mux.HandleFunc("POST /api/v1/streams/{id}/login", s.handleStreamLogin)
+	mux.HandleFunc("GET /api/v1/streams/{id}/chat", s.handleStreamChatHistory)
+	mux.HandleFunc("POST /api/v1/streams/{id}/chat", s.handleStreamChatSend)
+	mux.HandleFunc("DELETE /api/v1/streams/{id}/chat/{messageID}", s.handleStreamChatDelete)
+	mux.HandleFunc("GET /api/v1/streams/{id}/ticket", s.handleStreamTicket)
+	mux.HandleFunc("GET /api/v1/streams/{id}/ws", s.handleStreamWS)
+	mux.HandleFunc("GET /api/v1/streams/{id}/ingest", s.handleStreamIngest)
 	return s.withMiddleware(mux)
 }
 
@@ -138,6 +165,16 @@ func errToHTTP(w http.ResponseWriter, err error) {
 		writeErr(w, http.StatusServiceUnavailable, "extract_failed", "На сервере не установлен yt-dlp")
 	case errors.Is(err, extract.ErrTooLarge):
 		writeErr(w, http.StatusRequestEntityTooLarge, "bad_request", "Ответ слишком большой")
+	case errors.Is(err, extract.ErrLocalFilesDisabled):
+		writeErr(w, http.StatusForbidden, "forbidden", "Локальные файлы не разрешены на этом сервере")
+	case errors.Is(err, extract.ErrLocalFilesHostOnly):
+		writeErr(w, http.StatusForbidden, "forbidden", "Локальные файлы может добавлять только хост комнаты")
+	case errors.Is(err, extract.ErrLocalFileNotFound):
+		msg := "Локальный файл не найден на сервере"
+		if detail := errorDetail(err, extract.ErrLocalFileNotFound); detail != "" {
+			msg += ": " + detail
+		}
+		writeErr(w, http.StatusBadRequest, "bad_request", msg)
 	case errors.Is(err, errRateLimited):
 		writeErr(w, http.StatusTooManyRequests, "rate_limited", "Слишком много запросов, попробуйте позже")
 	default:
@@ -270,10 +307,7 @@ func (s *Server) handleHealth(w http.ResponseWriter, r *http.Request) {
 }
 
 func (s *Server) handleInfo(w http.ResponseWriter, r *http.Request) {
-	features := []string{"rooms", "ws-sync", "stream-proxy", "uploads", "vk"}
-	if s.ex.HasTool() {
-		features = append(features, "ytdlp")
-	}
+	features := s.features()
 	scheme := "http"
 	if s.cfg.Secure() {
 		scheme = "https"
@@ -333,13 +367,21 @@ func (s *Server) handleCreateRoom(w http.ResponseWriter, r *http.Request) {
 	if body.Collaborative != nil {
 		collab = *body.Collaborative
 	}
+	tracks := body.Tracks
+	if len(tracks) > 0 {
+		var err error
+		if tracks, err = prepareTracks(tracks, s.cfg.AllowLocalFiles, s.cfg.AllowLocalFiles); err != nil {
+			errToHTTP(w, err)
+			return
+		}
+	}
 	rm, err := s.mgr.Create(body.Name, collab)
 	if err != nil {
 		writeErr(w, http.StatusInternalServerError, "server_error", "Не удалось создать комнату")
 		return
 	}
-	if len(body.Tracks) > 0 {
-		rm.AddTracks(body.Tracks, true)
+	if len(tracks) > 0 {
+		rm.AddTracks(tracks, true)
 		if len(body.Queue) > 0 {
 			_ = rm.ReorderQueue(body.Queue)
 		}
@@ -439,7 +481,7 @@ func (s *Server) handleRoomAction(w http.ResponseWriter, r *http.Request) {
 			return
 		}
 	case "shuffle":
-		if err := rm.Shuffle(); err != nil {
+		if err := rm.Shuffle(args.TrackID); err != nil {
 			errToHTTP(w, err)
 			return
 		}
@@ -485,11 +527,25 @@ func (s *Server) handleRoomTracks(w http.ResponseWriter, r *http.Request) {
 		// Parsing remote sources can take tens of seconds (yt-dlp, big
 		// playlists). Accept immediately and deliver the result through the
 		// realtime channel so clients never sit on a long HTTP request.
-		if _, err := extract.NormalizeURL(body.URL); err != nil {
+		allowLocal := s.localFilesAllowed(role)
+		if extract.IsLocalSource(body.URL) {
+			if !allowLocal {
+				if s.cfg.AllowLocalFiles {
+					errToHTTP(w, extract.ErrLocalFilesHostOnly)
+				} else {
+					errToHTTP(w, extract.ErrLocalFilesDisabled)
+				}
+				return
+			}
+			if err := validateLocalSource(body.URL); err != nil {
+				errToHTTP(w, err)
+				return
+			}
+		} else if _, err := extract.NormalizeURL(body.URL); err != nil {
 			errToHTTP(w, err)
 			return
 		}
-		s.extractInBackground(rm, body.URL)
+		s.extractInBackground(rm, body.URL, allowLocal)
 		writeJSON(w, http.StatusAccepted, map[string]any{
 			"status": "accepted",
 			"state":  s.statePayload(rm),
@@ -507,12 +563,17 @@ func (s *Server) handleRoomTracks(w http.ResponseWriter, r *http.Request) {
 			errToHTTP(w, fmt.Errorf("%w: пустой список треков", room.ErrBadRequest))
 			return
 		}
-		// Client-minted ids may collide across rooms; re-mint to be safe.
-		for i := range body.Tracks {
-			body.Tracks[i].ID = room.NewTrackID()
-			body.Tracks[i].StreamURL = nil
+		tracks, err := prepareTracks(body.Tracks, s.localFilesAllowed(role), s.cfg.AllowLocalFiles)
+		if err != nil {
+			errToHTTP(w, err)
+			return
 		}
-		added := rm.AddTracks(body.Tracks, true)
+		// Client-minted ids may collide across rooms; re-mint to be safe.
+		for i := range tracks {
+			tracks[i].ID = room.NewTrackID()
+			tracks[i].StreamURL = nil
+		}
+		added := rm.AddTracks(tracks, true)
 		writeJSON(w, http.StatusOK, map[string]any{
 			"added": added,
 			"state": s.statePayload(rm),
@@ -532,7 +593,6 @@ func (s *Server) handleRoomTracks(w http.ResponseWriter, r *http.Request) {
 			errToHTTP(w, room.ErrTrackUnknown)
 			return
 		}
-		_ = role
 		writeJSON(w, http.StatusOK, s.queuePayload(rm))
 	default:
 		writeErr(w, http.StatusNotFound, "not_found", "Неизвестное действие")

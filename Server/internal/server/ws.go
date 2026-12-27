@@ -259,9 +259,9 @@ func (c *client) handleCommand(msg wsMessage) {
 	if err != nil {
 		code := "bad_request"
 		switch {
-		case errors.Is(err, room.ErrForbidden):
+		case errors.Is(err, room.ErrForbidden), errors.Is(err, extract.ErrLocalFilesDisabled), errors.Is(err, extract.ErrLocalFilesHostOnly):
 			code = "forbidden"
-		case errors.Is(err, extract.ErrToolMissing), errors.Is(err, extract.ErrNothingFound), errors.Is(err, extract.ErrToolFailed), errors.Is(err, extract.ErrTooLarge):
+		case errors.Is(err, extract.ErrToolMissing), errors.Is(err, extract.ErrNothingFound), errors.Is(err, extract.ErrToolFailed), errors.Is(err, extract.ErrTooLarge), errors.Is(err, extract.ErrLocalFileNotFound):
 			code = "extract_failed"
 		case errors.Is(err, errRateLimited):
 			code = "rate_limited"
@@ -299,7 +299,7 @@ func (c *client) execute(name string, args cmdArgs) error {
 	case "prev":
 		return rm.Previous()
 	case "shuffle":
-		return rm.Shuffle()
+		return rm.Shuffle(args.TrackID)
 	case "repeat":
 		if args.Enabled == nil {
 			return fmt.Errorf("%w: enabled required", room.ErrBadRequest)
@@ -310,22 +310,37 @@ func (c *client) execute(name string, args cmdArgs) error {
 		if !c.hub.srv.extractLimiter.Allow("extract:ws:" + rm.ID()) {
 			return errRateLimited
 		}
-		if _, err := extract.NormalizeURL(args.URL); err != nil {
+		allowLocal := c.hub.srv.localFilesAllowed(c.role)
+		if extract.IsLocalSource(args.URL) {
+			if !allowLocal {
+				if c.hub.srv.cfg.AllowLocalFiles {
+					return extract.ErrLocalFilesHostOnly
+				}
+				return extract.ErrLocalFilesDisabled
+			}
+			if err := validateLocalSource(args.URL); err != nil {
+				return err
+			}
+		} else if _, err := extract.NormalizeURL(args.URL); err != nil {
 			return err
 		}
 		// Extraction runs in the background; progress arrives as queue
 		// broadcasts (and failures as room error messages).
-		c.hub.srv.extractInBackground(rm, args.URL)
+		c.hub.srv.extractInBackground(rm, args.URL, allowLocal)
 		return nil
 	case "addTracks":
 		if len(args.Tracks) == 0 {
 			return fmt.Errorf("%w: tracks required", room.ErrBadRequest)
 		}
-		for i := range args.Tracks {
-			args.Tracks[i].ID = room.NewTrackID()
-			args.Tracks[i].StreamURL = nil
+		tracks, err := prepareTracks(args.Tracks, c.hub.srv.localFilesAllowed(c.role), c.hub.srv.cfg.AllowLocalFiles)
+		if err != nil {
+			return err
 		}
-		rm.AddTracks(args.Tracks, true)
+		for i := range tracks {
+			tracks[i].ID = room.NewTrackID()
+			tracks[i].StreamURL = nil
+		}
+		rm.AddTracks(tracks, true)
 		return nil
 	case "removeTrack":
 		return rm.RemoveTrack(args.TrackID)
