@@ -76,7 +76,7 @@ func (s *Server) streamAuth(w http.ResponseWriter, r *http.Request, needHost boo
 
 // handleCreateStream: body {name}. Returns the share link and host token.
 func (s *Server) handleCreateStream(w http.ResponseWriter, r *http.Request) {
-	if !s.createLimiter.Allow("stream:" + clientIP(r)) {
+	if !s.createLimiter.Allow("stream:" + s.clientIP(r)) {
 		errToHTTP(w, errRateLimited)
 		return
 	}
@@ -295,6 +295,10 @@ func (s *Server) handleStreamIngest(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	id := st.ID()
+	// A newer ingest socket (for example after a client restart) replaces the
+	// old one; the previous handler sees it no longer owns the stream and will
+	// not tear it down on its way out.
+	gen := s.live.claimIngest(id, conn)
 	st.SetLive(true)
 	listeners := s.live.setLive(id, true)
 	s.chatHub.broadcastStatus(st, listeners)
@@ -328,8 +332,13 @@ func (s *Server) handleStreamIngest(w http.ResponseWriter, r *http.Request) {
 	defer func() {
 		conn.Close()
 		close(stopPing)
+		if !s.live.isIngestOwner(id, gen) || !s.live.releaseIngest(id, gen) {
+			// A newer publisher took over (or the stream was finished):
+			// leaving the live state alone keeps the new broadcast running.
+			log.Printf("stream %s: ingest disconnected (stream finished or superseded)", id)
+			return
+		}
 		st.SetLive(false)
-		s.live.setLive(id, false)
 		s.chatHub.broadcastStatus(st, 0)
 		s.scheduleStreamCleanup(id)
 		log.Printf("stream %s: ingest disconnected", id)
@@ -341,6 +350,9 @@ func (s *Server) handleStreamIngest(w http.ResponseWriter, r *http.Request) {
 			return
 		}
 		conn.SetReadDeadline(time.Now().Add(pongWait))
+		if !s.live.isIngestOwner(id, gen) {
+			return
+		}
 		if len(data) == 0 {
 			continue
 		}

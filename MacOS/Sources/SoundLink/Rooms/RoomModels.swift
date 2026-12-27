@@ -13,19 +13,31 @@ struct RoomPlayback: Codable, Equatable, Sendable {
     var position: Double
     var updatedAtMs: Int64
     var repeatOne: Bool
+    /// Active shuffle permutation (shuffle-and-play). The visible queue keeps
+    /// its order; the server walks this sequence for next/prev/auto-advance.
+    var shuffleOrder: [String]
 
-    init(trackID: String?, status: String, position: Double, updatedAtMs: Int64, repeatOne: Bool) {
+    init(
+        trackID: String?,
+        status: String,
+        position: Double,
+        updatedAtMs: Int64,
+        repeatOne: Bool,
+        shuffleOrder: [String] = []
+    ) {
         self.trackID = trackID
         self.status = status
         self.position = position
         self.updatedAtMs = updatedAtMs
         self.repeatOne = repeatOne
+        self.shuffleOrder = shuffleOrder
     }
 
     enum CodingKeys: String, CodingKey {
         case trackID, status, position
         case updatedAtMs = "updatedAt"
         case repeatOne = "repeat"
+        case shuffleOrder
     }
 
     init(from decoder: Decoder) throws {
@@ -35,6 +47,7 @@ struct RoomPlayback: Codable, Equatable, Sendable {
         position = (try? c.decode(Double.self, forKey: .position)) ?? 0
         updatedAtMs = (try? c.decode(Int64.self, forKey: .updatedAtMs)) ?? 0
         repeatOne = (try? c.decode(Bool.self, forKey: .repeatOne)) ?? false
+        shuffleOrder = (try? c.decodeIfPresent([String].self, forKey: .shuffleOrder)) ?? []
     }
 
     func encode(to encoder: Encoder) throws {
@@ -44,6 +57,9 @@ struct RoomPlayback: Codable, Equatable, Sendable {
         try c.encode(position, forKey: .position)
         try c.encode(updatedAtMs, forKey: .updatedAtMs)
         try c.encode(repeatOne, forKey: .repeatOne)
+        if !shuffleOrder.isEmpty {
+            try c.encode(shuffleOrder, forKey: .shuffleOrder)
+        }
     }
 
     static let stopped = RoomPlayback(trackID: nil, status: "stopped", position: 0, updatedAtMs: 0, repeatOne: false)
@@ -139,7 +155,7 @@ struct RoomLink: Equatable, Sendable {
 
         guard let url = URL(string: text), let scheme = url.scheme?.lowercased(),
               scheme == "http" || scheme == "https", let host = url.host else { return nil }
-        var comps = URLComponents(url: url, resolvingAgainstBaseURL: false)
+        let comps = URLComponents(url: url, resolvingAgainstBaseURL: false)
 
         // Fragment: "#<guestToken>" or legacy "#g=<token>&h=<hostToken>".
         var token: String?
@@ -246,12 +262,24 @@ struct RoomSocketMessage: @unchecked Sendable {
 
     var kind: Kind
     var raw: [String: Any]
+    /// Heavy fields decoded straight from the original message bytes. One
+    /// JSONDecoder pass replaces the JSONSerialization → Data → decode
+    /// round-trip that every `tracks`/`playback` access used to perform.
+    private let payload: Payload?
+
+    private struct Payload: Decodable {
+        var playback: RoomPlayback?
+        var tracks: [Track]?
+        var queue: [String]?
+        var room: RoomPublic?
+    }
 
     init?(json: Data) {
         guard let obj = try? JSONSerialization.jsonObject(with: json) as? [String: Any],
               let type = obj["type"] as? String, let kind = Kind(rawValue: type) else { return nil }
         self.kind = kind
         self.raw = obj
+        self.payload = try? RoomJSON.decoder.decode(Payload.self, from: json)
     }
 
     var serverTimeMs: Double? { raw["serverTime"] as? Double }
@@ -260,29 +288,31 @@ struct RoomSocketMessage: @unchecked Sendable {
     var role: String? { raw["role"] as? String }
 
     var playback: RoomPlayback? {
+        if let payload { return payload.playback }
+        // Fallback for a message that failed the single-pass decode.
         guard let obj = raw["playback"] as? [String: Any] else { return nil }
-        return Self.decodePlayback(obj)
+        return RoomJSON.decodePlayback(obj)
     }
 
-    var queueIDs: [String]? { raw["queue"] as? [String] }
+    var queueIDs: [String]? {
+        if let payload { return payload.queue }
+        return raw["queue"] as? [String]
+    }
     var queueRev: Int? { raw["queueRev"] as? Int }
 
     var tracks: [Track]? {
+        if let payload { return payload.tracks }
         guard let arr = raw["tracks"] as? [[String: Any]] else { return nil }
         return RoomJSON.decodeTracks(arr)
     }
 
     var room: RoomPublic? {
+        if let payload { return payload.room }
         guard let obj = raw["room"] as? [String: Any] else { return nil }
         return RoomJSON.decodeRoom(obj)
     }
 
     var errorMessage: String? { raw["message"] as? String }
-
-    private static func decodePlayback(_ obj: [String: Any]) -> RoomPlayback? {
-        guard let data = try? JSONSerialization.data(withJSONObject: obj) else { return nil }
-        return try? RoomJSON.decoder.decode(RoomPlayback.self, from: data)
-    }
 }
 
 /// JSON codable helpers shared by all room networking (same date policy as the
@@ -325,6 +355,13 @@ enum RoomJSON {
     static func decodeRoom(_ obj: [String: Any]) -> RoomPublic? {
         guard let data = try? JSONSerialization.data(withJSONObject: obj) else { return nil }
         return try? decoder.decode(RoomPublic.self, from: data)
+    }
+
+    /// Fallback for decoded JSON trees (message payloads that failed the
+    /// single-pass decode, REST responses).
+    static func decodePlayback(_ obj: [String: Any]) -> RoomPlayback? {
+        guard let data = try? JSONSerialization.data(withJSONObject: obj) else { return nil }
+        return try? decoder.decode(RoomPlayback.self, from: data)
     }
 
     static func decodeTracks(_ arr: [[String: Any]]) -> [Track] {

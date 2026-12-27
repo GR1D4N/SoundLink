@@ -1,0 +1,56 @@
+name: CI
+
+on:
+  push:
+  pull_request:
+
+permissions:
+  contents: read
+
+jobs:
+  server:
+    runs-on: ubuntu-latest
+    defaults:
+      run:
+        working-directory: Server
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-go@v5
+        with:
+          go-version-file: Server/go.mod
+          cache: true
+          cache-dependency-path: Server/go.sum
+
+      - name: gofmt
+        run: |
+          unformatted="$(gofmt -l .)"
+          if [ -n "$unformatted" ]; then
+            echo "gofmt required for:"
+            echo "$unformatted"
+            exit 1
+          fi
+
+      - name: go vet
+        run: go vet ./...
+
+      - name: go test
+        run: go test -race ./...
+
+  macos:
+    runs-on: macos-15
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: swift build
+        run: swift build --package-path MacOS
+
+      # Tests are added by the macOS track independently: run them when the
+      # directory exists so the job picks them up without further edits.
+      - name: swift test
+        run: |
+          if [ -d MacOS/Tests ]; then
+            swift test --package-path MacOS
+          else
+            echo "MacOS/Tests does not exist; skipping swift test"
+          fi

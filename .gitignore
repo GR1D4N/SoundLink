@@ -12,3 +12,7 @@ Server/bin/
 Server/data/
 Server/.env
 Server/cover.out
+Server/*.log
+
+# temp files
+*.tmp

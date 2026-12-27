@@ -50,6 +50,10 @@ type Playback struct {
 	Position  float64 `json:"position"`
 	UpdatedAt int64   `json:"updatedAt"`
 	Repeat    bool    `json:"repeat"`
+	// ShuffleOrder is the active shuffle permutation (shuffle-and-play). The
+	// visible queue keeps its original order; Next/Previous/end-of-track walk
+	// this sequence instead. Empty means normal queue order.
+	ShuffleOrder []string `json:"shuffleOrder,omitempty"`
 }
 
 // Room is the wire representation of a room. The persisted form (room.doc)

@@ -1,4 +1,4 @@
-.PHONY: build run test vet smoke docker clean
+.PHONY: build run test test-race vet lint smoke docker clean
 
 build:
 	Scripts/build.sh
@@ -9,9 +9,16 @@ run:
 test:
 	go test ./...
 
+test-race:
+	go test -race ./...
+
+# Fails on unformatted files and on go vet findings.
 vet:
+	test -z "$$(gofmt -l .)"
 	go vet ./...
-	gofmt -l .
+
+lint:
+	go vet ./...
 
 smoke:
 	Scripts/smoke.sh

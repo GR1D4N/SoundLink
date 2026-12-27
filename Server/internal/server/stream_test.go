@@ -2,13 +2,19 @@ package server
 
 import (
 	"bytes"
+	"encoding/base64"
 	"io"
 	"net/http"
+	"net/http/httptest"
 	"strings"
+	"sync/atomic"
 	"testing"
 	"time"
 
 	"github.com/gorilla/websocket"
+
+	"soundlink/server/internal/config"
+	"soundlink/server/internal/model"
 )
 
 func createStream(e *testEnv, name string) (id, host, guest, share string) {
@@ -308,5 +314,340 @@ func TestStreamIngestRelayAndTicket(t *testing.T) {
 	}
 	if !bytes.Equal(got, frame) {
 		t.Fatalf("relayed bytes differ: %x", got)
+	}
+}
+
+// The `u=` capability must round-trip through AES-GCM and reject any tampering
+// as well as the old plain-base64 format.
+func TestHLSURISealRoundTrip(t *testing.T) {
+	p := newStreamProxy(&Server{cfg: &config.Config{Secret: []byte("0123456789abcdef0123456789abcdef")}})
+	uri := "https://cdn.example.com/live/seg-1.aac?token=secret"
+
+	sealed, err := p.sealURI(uri)
+	if err != nil {
+		t.Fatalf("seal: %v", err)
+	}
+	if strings.Contains(sealed, "cdn.example.com") || strings.Contains(sealed, "seg-1") {
+		t.Fatalf("sealed token leaks the upstream URI: %s", sealed)
+	}
+	got, err := p.openURI(sealed)
+	if err != nil || got != uri {
+		t.Fatalf("open: %q, %v", got, err)
+	}
+
+	// Every seal uses a fresh nonce.
+	sealed2, err := p.sealURI(uri)
+	if err != nil {
+		t.Fatalf("seal #2: %v", err)
+	}
+	if sealed == sealed2 {
+		t.Fatal("nonce reused between seals")
+	}
+
+	// Flipping one bit must fail authentication.
+	raw, err := base64.RawURLEncoding.DecodeString(sealed)
+	if err != nil {
+		t.Fatal(err)
+	}
+	raw[len(raw)-1] ^= 0x01
+	if _, err := p.openURI(base64.RawURLEncoding.EncodeToString(raw)); err == nil {
+		t.Fatal("tampered token accepted")
+	}
+
+	// The legacy unauthenticated base64 format is intentionally unsupported.
+	if _, err := p.openURI(base64.RawURLEncoding.EncodeToString([]byte(uri))); err == nil {
+		t.Fatal("legacy base64 uri accepted")
+	}
+}
+
+// A dead source is remembered briefly: the second /stream request within the
+// negative-cache window must answer 502 without touching the upstream again.
+func TestStreamResolveNegativeCache(t *testing.T) {
+	e := newTestEnv(t)
+
+	var hits atomic.Int64
+	broken := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		hits.Add(1)
+		http.Error(w, "gone", http.StatusNotFound)
+	}))
+	defer broken.Close()
+
+	id, host, _, _ := e.createRoom("Broken", true)
+	_, body := e.do("POST", "/api/v1/rooms/"+id+"/tracks/add", host, map[string]any{
+		"tracks": []model.Track{{
+			Title: "Dead", SourceURL: broken.URL + "/dead.mp3", IsDirect: true,
+		}},
+	})
+	trackID := body["added"].([]any)[0].(map[string]any)["id"].(string)
+	_, ticket := e.do("GET", "/api/v1/rooms/"+id+"/ticket?trackID="+trackID, host, nil)
+	streamURL := e.srv.URL + ticket["url"].(string)
+
+	resp, err := http.Get(streamURL)
+	if err != nil {
+		t.Fatal(err)
+	}
+	io.Copy(io.Discard, resp.Body)
+	resp.Body.Close()
+	// Upstream 404 is *not* forwarded: 404 is reserved for room/track lookups.
+	// The client gets a classified 502 and must not treat it as a dead ticket.
+	if resp.StatusCode != http.StatusBadGateway {
+		t.Fatalf("dead source: got %d, want 502", resp.StatusCode)
+	}
+	if got := hits.Load(); got != 1 {
+		t.Fatalf("upstream hits after first request: %d", got)
+	}
+
+	resp2, err := http.Get(streamURL)
+	if err != nil {
+		t.Fatal(err)
+	}
+	io.Copy(io.Discard, resp2.Body)
+	resp2.Body.Close()
+	if resp2.StatusCode != http.StatusBadGateway {
+		t.Fatalf("negative-cache response: %d", resp2.StatusCode)
+	}
+	if got := hits.Load(); got != 1 {
+		t.Fatalf("upstream re-fetched within the negative cache: %d hits", got)
+	}
+}
+
+// AVPlayer probes the same playlist repeatedly: the micro-cache must serve the
+// second request without another upstream fetch, and the body must not leak the
+// origin CDN.
+func TestHLSPlaylistMicroCache(t *testing.T) {
+	e := newTestEnv(t)
+
+	var fetches atomic.Int64
+	mux := http.NewServeMux()
+	mux.HandleFunc("/live.m3u8", func(w http.ResponseWriter, r *http.Request) {
+		fetches.Add(1)
+		w.Header().Set("Content-Type", "application/vnd.apple.mpegurl")
+		io.WriteString(w, "#EXTM3U\n#EXT-X-TARGETDURATION:6\n#EXTINF:6,\nseg.aac\n#EXT-X-ENDLIST\n")
+	})
+	mux.HandleFunc("/seg.aac", func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "audio/aac")
+		_, _ = w.Write([]byte("audio"))
+	})
+	upstream := httptest.NewServer(mux)
+	defer upstream.Close()
+
+	id, host, _, _ := e.createRoom("HLSCache", true)
+	_, body := e.do("POST", "/api/v1/rooms/"+id+"/tracks/add", host, map[string]any{
+		"tracks": []model.Track{{
+			Title: "Radio", SourceURL: upstream.URL + "/live.m3u8",
+			Source: ptrStr("HLS"), IsDirect: true,
+		}},
+	})
+	trackID := body["added"].([]any)[0].(map[string]any)["id"].(string)
+	_, ticket := e.do("GET", "/api/v1/rooms/"+id+"/ticket?trackID="+trackID, host, nil)
+	streamURL := e.srv.URL + ticket["url"].(string)
+
+	for i := 0; i < 2; i++ {
+		resp, err := http.Get(streamURL)
+		if err != nil {
+			t.Fatal(err)
+		}
+		raw, _ := io.ReadAll(resp.Body)
+		resp.Body.Close()
+		if resp.StatusCode != http.StatusOK {
+			t.Fatalf("playlist #%d: %d", i, resp.StatusCode)
+		}
+		text := string(raw)
+		if !strings.Contains(text, "/uri?u=") {
+			t.Fatalf("playlist #%d not rewritten: %s", i, text)
+		}
+		if strings.Contains(text, upstream.URL) || strings.Contains(text, "seg.aac") {
+			t.Fatalf("playlist #%d leaks upstream: %s", i, text)
+		}
+	}
+	if got := fetches.Load(); got != 1 {
+		t.Fatalf("playlist fetched %d times, want 1 (micro-cache)", got)
+	}
+}
+
+// A freshly extracted URL can 403 for ~1–2 s (measured against YouTube). The
+// proxy must probe it and only publish it once the origin serves it.
+func TestStreamWaitsForYoungUpstream(t *testing.T) {
+	e := newTestEnv(t)
+	audio := bytes.Repeat([]byte("warm-audio-"), 64)
+	var hits atomic.Int64
+	up := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if hits.Add(1) <= 2 {
+			http.Error(w, "young url", http.StatusForbidden)
+			return
+		}
+		w.Header().Set("Content-Type", "audio/mpeg")
+		w.Header().Set("Accept-Ranges", "bytes")
+		http.ServeContent(w, r, "a.mp3", time.Time{}, bytes.NewReader(audio))
+	}))
+	defer up.Close()
+
+	id, host, _, _ := e.createRoom("Young", true)
+	_, body := e.do("POST", "/api/v1/rooms/"+id+"/tracks/add", host, map[string]any{
+		"tracks": []model.Track{{Title: "Y", SourceURL: up.URL + "/a.mp3", IsDirect: true}},
+	})
+	trackID := body["added"].([]any)[0].(map[string]any)["id"].(string)
+	_, ticket := e.do("GET", "/api/v1/rooms/"+id+"/ticket?trackID="+trackID, host, nil)
+
+	start := time.Now()
+	resp, err := http.Get(e.srv.URL + ticket["url"].(string))
+	if err != nil {
+		t.Fatal(err)
+	}
+	got, _ := io.ReadAll(resp.Body)
+	resp.Body.Close()
+	if resp.StatusCode != http.StatusOK {
+		t.Fatalf("young URL: %d, want 200", resp.StatusCode)
+	}
+	if !bytes.Equal(got, audio) {
+		t.Fatalf("body mismatch: %d bytes", len(got))
+	}
+	if elapsed := time.Since(start); elapsed < 500*time.Millisecond {
+		t.Fatalf("warm-up did not wait: %s", elapsed)
+	}
+	if hits.Load() < 3 {
+		t.Fatalf("upstream hits = %d, want at least 3", hits.Load())
+	}
+}
+
+// A source that never becomes ready must yield a *classified* 503, never a
+// forwarded 403 (which the client would mistake for an expired ticket).
+func TestStreamClassifiesNotReady(t *testing.T) {
+	e := newTestEnv(t)
+	var hits atomic.Int64
+	up := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		hits.Add(1)
+		http.Error(w, "always forbidden", http.StatusForbidden)
+	}))
+	defer up.Close()
+
+	id, host, _, _ := e.createRoom("NotReady", true)
+	_, body := e.do("POST", "/api/v1/rooms/"+id+"/tracks/add", host, map[string]any{
+		"tracks": []model.Track{{Title: "N", SourceURL: up.URL + "/a.mp3", IsDirect: true}},
+	})
+	trackID := body["added"].([]any)[0].(map[string]any)["id"].(string)
+	_, ticket := e.do("GET", "/api/v1/rooms/"+id+"/ticket?trackID="+trackID, host, nil)
+
+	resp, err := http.Get(e.srv.URL + ticket["url"].(string))
+	if err != nil {
+		t.Fatal(err)
+	}
+	raw, _ := io.ReadAll(resp.Body)
+	resp.Body.Close()
+	if resp.StatusCode != http.StatusServiceUnavailable {
+		t.Fatalf("not-ready source: %d, want 503 (body %s)", resp.StatusCode, raw)
+	}
+	if resp.Header.Get("Retry-After") == "" {
+		t.Fatal("503 without Retry-After")
+	}
+	if !strings.Contains(string(raw), "upstream_not_ready") {
+		t.Fatalf("body does not carry the error code: %s", raw)
+	}
+	if hits.Load() < int64(len(warmDelays)) {
+		t.Fatalf("warm-up attempts = %d, want %d", hits.Load(), len(warmDelays))
+	}
+}
+
+// A transient rejection of the warmed URL is retried on the same URL before a
+// new resolution is attempted.
+func TestStreamRetriesSameURL(t *testing.T) {
+	e := newTestEnv(t)
+	audio := bytes.Repeat([]byte("same-url-"), 64)
+	var hits atomic.Int64
+	up := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		// 1 = warm-up, 2 = first stream attempt (fails once), 3 = retry.
+		if hits.Add(1) == 2 {
+			http.Error(w, "transient", http.StatusForbidden)
+			return
+		}
+		w.Header().Set("Content-Type", "audio/mpeg")
+		w.Header().Set("Accept-Ranges", "bytes")
+		http.ServeContent(w, r, "a.mp3", time.Time{}, bytes.NewReader(audio))
+	}))
+	defer up.Close()
+
+	id, host, _, _ := e.createRoom("Retry", true)
+	_, body := e.do("POST", "/api/v1/rooms/"+id+"/tracks/add", host, map[string]any{
+		"tracks": []model.Track{{Title: "R", SourceURL: up.URL + "/a.mp3", IsDirect: true}},
+	})
+	trackID := body["added"].([]any)[0].(map[string]any)["id"].(string)
+	_, ticket := e.do("GET", "/api/v1/rooms/"+id+"/ticket?trackID="+trackID, host, nil)
+
+	start := time.Now()
+	resp, err := http.Get(e.srv.URL + ticket["url"].(string))
+	if err != nil {
+		t.Fatal(err)
+	}
+	io.Copy(io.Discard, resp.Body)
+	resp.Body.Close()
+	if resp.StatusCode != http.StatusOK {
+		t.Fatalf("retry: %d, want 200", resp.StatusCode)
+	}
+	if time.Since(start) < 250*time.Millisecond {
+		t.Fatal("transient failure was not retried after a backoff")
+	}
+	if hits.Load() != 3 {
+		t.Fatalf("upstream hits = %d, want 3", hits.Load())
+	}
+}
+
+// yt-dlp returns HLS manifests for YouTube Live without setting Source="HLS".
+// The URL itself must select the HLS rewrite path, including /uri segments.
+func TestHLSDetectedByResolvedURL(t *testing.T) {
+	e := newTestEnv(t)
+	segment := bytes.Repeat([]byte("hls-seg-"), 32)
+	mux := http.NewServeMux()
+	mux.HandleFunc("/master.m3u8", func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "application/vnd.apple.mpegurl")
+		io.WriteString(w, "#EXTM3U\n#EXT-X-TARGETDURATION:2\n#EXTINF:2,\nseg.aac\n#EXT-X-ENDLIST\n")
+	})
+	mux.HandleFunc("/seg.aac", func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "audio/aac")
+		w.Write(segment)
+	})
+	up := httptest.NewServer(mux)
+	defer up.Close()
+
+	id, host, _, _ := e.createRoom("Live", true)
+	_, body := e.do("POST", "/api/v1/rooms/"+id+"/tracks/add", host, map[string]any{
+		"tracks": []model.Track{{
+			Title: "Live", SourceURL: up.URL + "/master.m3u8",
+			Source: ptrStr("Youtube"), IsDirect: true,
+		}},
+	})
+	trackID := body["added"].([]any)[0].(map[string]any)["id"].(string)
+	_, ticket := e.do("GET", "/api/v1/rooms/"+id+"/ticket?trackID="+trackID, host, nil)
+
+	resp, err := http.Get(e.srv.URL + ticket["url"].(string))
+	if err != nil {
+		t.Fatal(err)
+	}
+	raw, _ := io.ReadAll(resp.Body)
+	resp.Body.Close()
+	if resp.StatusCode != 200 || !strings.Contains(resp.Header.Get("Content-Type"), "mpegurl") {
+		t.Fatalf("manifest: %d %q", resp.StatusCode, resp.Header.Get("Content-Type"))
+	}
+	text := string(raw)
+	if !strings.Contains(text, "/uri?u=") || strings.Contains(text, "seg.aac\n") {
+		t.Fatalf("playlist not rewritten: %s", text)
+	}
+	var segURL string
+	for _, line := range strings.Split(text, "\n") {
+		if strings.Contains(line, "/uri?u=") && !strings.HasPrefix(line, "#") {
+			segURL = strings.TrimSpace(line)
+			break
+		}
+	}
+	if segURL == "" {
+		t.Fatalf("no segment URI: %s", text)
+	}
+	sresp, err := http.Get(segURL)
+	if err != nil {
+		t.Fatal(err)
+	}
+	got, _ := io.ReadAll(sresp.Body)
+	sresp.Body.Close()
+	if !bytes.Equal(got, segment) {
+		t.Fatalf("segment mismatch: %d bytes", len(got))
 	}
 }

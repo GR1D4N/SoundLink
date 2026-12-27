@@ -18,6 +18,7 @@ import (
 	"path"
 	"strconv"
 	"strings"
+	"sync"
 	"time"
 
 	"soundlink/server/internal/model"
@@ -50,6 +51,9 @@ type Extractor struct {
 	HTTP        *http.Client
 	// VK is the native VK Music client (yt-dlp has no VK audio extractor).
 	VK *vkClient
+
+	versionOnce sync.Once
+	version     string
 }
 
 func New(ytdlpPath string, maxPlaylist int) *Extractor {
@@ -68,6 +72,35 @@ func New(ytdlpPath string, maxPlaylist int) *Extractor {
 
 // HasTool reports whether yt-dlp is available (for /api/v1/info).
 func (e *Extractor) HasTool() bool { return e.YtdlpPath != "" }
+
+// Version returns the yt-dlp version ("" when unavailable), cached after the
+// first call. YouTube breakages are usually fixed by updating yt-dlp, so the
+// version belongs in diagnostics.
+func (e *Extractor) Version() string {
+	e.versionOnce.Do(func() {
+		if !e.HasTool() {
+			return
+		}
+		ctx, cancel := context.WithTimeout(context.Background(), 3*time.Second)
+		defer cancel()
+		out, err := exec.CommandContext(ctx, e.YtdlpPath, "--version").Output()
+		if err == nil {
+			e.version = strings.TrimSpace(string(out))
+		}
+	})
+	return e.version
+}
+
+// SetHTTPClient routes every outbound request of the extractor through c:
+// direct-link probes and config downloads use e.HTTP, VK Music uses its own
+// lazily-created client. Pass the SSRF-guarded netguard client in production.
+func (e *Extractor) SetHTTPClient(c *http.Client) {
+	if c == nil {
+		return
+	}
+	e.HTTP = c
+	e.vkClient().http = c
+}
 
 // Result of extracting one link.
 type Result struct {
@@ -107,13 +140,15 @@ func (e *Extractor) ExtractWithOptions(ctx context.Context, raw string, opts Ext
 	if link, ok := parseVKLink(normalized); ok {
 		return e.extractVK(ctx, link)
 	}
-	ext := strings.ToLower(path.Ext(normalized.Path))
+	// Extension maps are keyed without the dot ("mp3", "link"), matching
+	// client-side `pathExtension`; path.Ext keeps it, so strip it once here.
+	ext := strings.ToLower(strings.TrimPrefix(path.Ext(normalized.Path), "."))
 	switch ext {
-	case ".m3u", ".pls":
+	case "m3u", "pls":
 		return nil, fmt.Errorf("%w: файлы плейлистов .m3u/.pls не поддерживаются — используйте прямую аудиоссылку", ErrUnsupported)
 	}
 	switch {
-	case ext == ".m3u8":
+	case ext == "m3u8":
 		return hlsResult(normalized), nil
 	case configExtensions[ext]:
 		return e.extractConfig(ctx, normalized.String(), opts)

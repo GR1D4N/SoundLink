@@ -22,7 +22,7 @@ enum RoomError: LocalizedError {
     var errorDescription: String? {
         switch self {
         case .invalidServer:
-            return "Адрес сервера не похож на ссылку. Пример: https://soundlink.example.com"
+            return "Сервер должен использовать https://… (http:// разрешён только для локальных адресов). Пример: https://soundlink.example.com"
         case .network(let m): return "Сервер недоступен: \(m)"
         case .server(let m): return m
         case .forbidden: return "Недостаточно прав: комната управляется только хостом"
@@ -64,11 +64,28 @@ final class RoomsStore {
     @ObservationIgnored private var pingTask: Task<Void, Never>?
     @ObservationIgnored private var reconcileTask: Task<Void, Never>?
     @ObservationIgnored private var tickets: [UUID: (url: URL, expiry: Date)] = [:]
+    /// Tracks whose next ticket request must ask the server to discard its
+    /// cached CDN resolution (`fresh=1`) — set by the playback-failure retry.
+    @ObservationIgnored private var freshTicketRequests: Set<UUID> = []
     /// Server time minus local time (seconds), maintained by ping/pong RTT.
     @ObservationIgnored private(set) var clockOffset = 0.0
     @ObservationIgnored private var pendingPongs: [Int64: Date] = [:]
     @ObservationIgnored private var lastPongAt = Date.distantPast
     @ObservationIgnored private var didNotifyUnavailable = false
+    /// Last queue revision applied from the server; older `state`/`queue`
+    /// messages are ignored so out-of-order deliveries cannot roll the queue
+    /// back.
+    @ObservationIgnored private var lastQueueRev: Int?
+    /// Derived queue view: `snapshot.tracks` indexed by server id plus the
+    /// queue-ordered array. Rebuilt only when the snapshot's tracks/queue
+    /// change, not on every access.
+    @ObservationIgnored private var queueCacheByID: [String: Track] = [:]
+    @ObservationIgnored private var queueCacheOrder: [Track] = []
+    @ObservationIgnored private var queueCacheDirty = true
+    /// Per-server upload cap reported by `/api/v1/info` (`limits.maxUploadMB`);
+    /// servers that do not report it keep the client-side default.
+    @ObservationIgnored private var uploadLimitMB: [String: Int64] = [:]
+    private static let defaultUploadLimitMB: Int64 = 100
     /// A single WebSocket handshake attempt must finish within this window.
     @ObservationIgnored private static let connectTimeout: TimeInterval = 10
     /// Automatic reconnect attempts after a drop before the client gives up.
@@ -116,14 +133,30 @@ final class RoomsStore {
 
     var roomTracks: [Track] { snapshot?.tracks ?? [] }
 
+    /// Queue entries in server order. Duplicate ids in `snapshot.tracks` must
+    /// not abort the app; the first entry for an id wins and later copies are
+    /// ignored (the server never emits duplicates).
     var queueTracks: [Track] {
-        guard let snap = snapshot else { return [] }
-        // Duplicate ids must not abort the app; last entry wins.
+        if !queueCacheDirty { return queueCacheOrder }
+        queueCacheDirty = false
+        guard let snap = snapshot else {
+            queueCacheByID.removeAll(keepingCapacity: true)
+            queueCacheOrder = []
+            return []
+        }
         var byID: [String: Track] = [:]
+        byID.reserveCapacity(snap.tracks.count)
         for track in snap.tracks where byID[track.serverID] == nil {
             byID[track.serverID] = track
         }
-        return snap.queue.compactMap { byID[$0] }
+        queueCacheByID = byID
+        queueCacheOrder = snap.queue.compactMap { byID[$0] }
+        return queueCacheOrder
+    }
+
+    /// Drops the derived queue views; every snapshot mutation must call this.
+    private func invalidateQueueCache() {
+        queueCacheDirty = true
     }
 
     var currentTrack: Track? {
@@ -154,6 +187,8 @@ final class RoomsStore {
         saveQueue.async { [roomsURL] in
             guard let data = try? encoder.encode(list) else { return }
             try? data.write(to: roomsURL, options: .atomic)
+            // rooms.json carries host tokens: keep it private to the user.
+            try? FileManager.default.setAttributes([.posixPermissions: 0o600], ofItemAtPath: roomsURL.path)
         }
     }
 
@@ -168,10 +203,47 @@ final class RoomsStore {
         player.roomCommandHandler = { [weak self] command in
             self?.handlePlayerCommand(command)
         }
+        // An expired ticket or a rejected stream surfaces as HTTP 403/503/502:
+        // the player asks for the reload mode implied by that status.
+        player.roomStreamRetry = { [weak self] trackID, mode in
+            self?.reloadRoomStream(trackID: trackID, mode: mode) ?? false
+        }
         // Playing a library track locally detaches the room projection.
         player.onLocalUserPlay = { [weak self] in
             self?.deactivate()
         }
+    }
+
+    /// Forgets the cached ticket for a track so the next resolve asks the
+    /// server for a fresh one.
+    func invalidateTicket(for trackID: UUID) {
+        tickets.removeValue(forKey: trackID)
+    }
+
+    /// Reloads the current room track at the live position. `sameURL` keeps the
+    /// ticket and the server-side CDN URL (the origin just needs a moment),
+    /// `newTicket` replaces only the local ticket, and `fresh` asks the server
+    /// to discard its cached CDN resolution as well.
+    private func reloadRoomStream(trackID: UUID, mode: AudioPlayer.RoomStreamReload) -> Bool {
+        guard let player = playerRef, let snap = snapshot,
+              let track = snap.tracks.first(where: { $0.id == trackID }) else { return false }
+        switch mode {
+        case .sameURL:
+            break
+        case .newTicket:
+            invalidateTicket(for: trackID)
+        case .fresh:
+            invalidateTicket(for: trackID)
+            freshTicketRequests.insert(trackID)
+        }
+        player.playRoomTrack(
+            track,
+            queue: queueTracks,
+            position: livePosition,
+            autoPlay: snap.playback.status == "playing",
+            keepRetryState: true
+        )
+        return true
     }
 
     /// Opens the room and starts realtime sync. `join` flag: room was created
@@ -179,10 +251,13 @@ final class RoomsStore {
     func activate(_ room: SavedRoom) {
         activeRoomID = room.id
         snapshot = nil
+        invalidateQueueCache()
+        lastQueueRev = nil
         role = room.hostToken != nil ? "host" : "guest"
         lastError = nil
         didNotifyUnavailable = false
         tickets.removeAll()
+        freshTicketRequests.removeAll()
         clearSelection()
         resetConnectionRetry()
         connectSocket()
@@ -201,6 +276,8 @@ final class RoomsStore {
     func deactivate() {
         activeRoomID = nil
         snapshot = nil
+        invalidateQueueCache()
+        lastQueueRev = nil
         listeners = 0
         connection = .offline
         clearSelection()
@@ -246,21 +323,10 @@ final class RoomsStore {
 
     // MARK: - Create / join
 
-    /// Normalizes whatever the user typed into a server base URL.
+    /// Normalizes whatever the user typed into a server base URL. Plain http is
+    /// only accepted for local hosts; remote servers must use https.
     static func normalizeServer(_ raw: String) -> String? {
-        var text = raw.trimmed
-        guard !text.isEmpty else { return nil }
-        if !text.contains("://") {
-            // Bare host: use https except for obvious local dev endpoints.
-            let local = text.hasPrefix("localhost") || text.hasPrefix("127.") || text.hasPrefix("[::1]")
-            text = (local ? "http://" : "https://") + text
-        }
-        guard var comps = URLComponents(string: text), let host = comps.host, !host.isEmpty else { return nil }
-        if comps.scheme?.lowercased() == "ws" { comps.scheme = "http" }
-        if comps.scheme?.lowercased() == "wss" { comps.scheme = "https" }
-        guard comps.scheme == "http" || comps.scheme == "https" else { return nil }
-        // Only scheme://host[:port] — drop any pasted path.
-        return comps.scheme! + "://" + host + (comps.port.map { ":\($0)" } ?? "")
+        ServerAddress.normalizeServer(raw)
     }
 
     /// Creates a room on `serverRaw`. `sources` are link strings (remote pages,
@@ -273,8 +339,7 @@ final class RoomsStore {
         collaborative: Bool,
         sources: [String],
         localTracks: [Track],
-        localFiles: [UUID: URL],
-        library: LibraryStore
+        localFiles: [UUID: URL]
     ) async throws -> SavedRoom {
         guard let server = Self.normalizeServer(serverRaw) else { throw RoomError.invalidServer }
         isBusy = true
@@ -284,6 +349,7 @@ final class RoomsStore {
             "name": name.trimmed.isEmpty ? "Комната" : name.trimmed,
             "collaborative": collaborative,
         ], timeout: 15)
+        applyLimits(created, serverBase: server)
         guard let roomObj = created["room"] as? [String: Any],
               let room = RoomJSON.decodeRoom(roomObj),
               let hostToken = created["hostToken"] as? String,
@@ -295,42 +361,56 @@ final class RoomsStore {
             hostToken: hostToken, collaborative: room.collaborative, addedAt: Date(), lastJoinedAt: Date()
         )
 
-        // Remote links: the server parses them (supports playlists/configs and,
-        // when SL_ALLOW_LOCAL_FILES is enabled there, server-local paths).
-        for source in sources.map({ $0.trimmed }).filter({ !$0.isEmpty }) {
-            do {
-                _ = try await requestJSON("POST", path: "/api/v1/rooms/\(room.id)/tracks/addURL", serverBase: server, token: hostToken, body: ["url": source])
-            } catch let error as RoomError {
-                // Keep the room usable; report the first failed source.
-                lastError = "Источник «\(source.prefix(40))…»: \(error.errorDescription ?? "ошибка")"
+        // Seeding the freshly created room can fail halfway. The host token is
+        // the only way to delete the room later, so on any failure the room is
+        // removed from the server before the error is rethrown instead of being
+        // left orphaned.
+        do {
+            // Remote links: the server parses them (supports playlists/configs and,
+            // when SL_ALLOW_LOCAL_FILES is enabled there, server-local paths).
+            for source in sources.map({ $0.trimmed }).filter({ !$0.isEmpty }) {
+                do {
+                    _ = try await requestJSON("POST", path: "/api/v1/rooms/\(room.id)/tracks/addURL", serverBase: server, token: hostToken, body: ["url": source])
+                } catch let error as RoomError {
+                    // Keep the room usable; report the first failed source.
+                    lastError = "Источник «\(source.prefix(40))…»: \(error.errorDescription ?? "ошибка")"
+                }
             }
-        }
 
-        // Client-resolved tracks: uploads for local audio, /tracks/add for links.
-        var remoteSeeds: [Track] = []
-        for track in localTracks {
-            if let file = localFiles[track.id] {
-                _ = try? await upload(file: file, track: track, serverBase: server, roomID: room.id, token: hostToken)
-            } else {
-                remoteSeeds.append(track)
+            // Client-resolved tracks: uploads for local audio, /tracks/add for links.
+            var remoteSeeds: [Track] = []
+            for track in localTracks {
+                if let file = localFiles[track.id] {
+                    _ = try? await upload(file: file, track: track, serverBase: server, roomID: room.id, token: hostToken)
+                } else {
+                    remoteSeeds.append(track)
+                }
             }
-        }
-        if !remoteSeeds.isEmpty {
-            let payload = try RoomJSON.encoder.encode(["tracks": remoteSeeds])
-            let obj = try JSONSerialization.jsonObject(with: payload) as? [String: Any] ?? [:]
-            _ = try await requestJSON("POST", path: "/api/v1/rooms/\(room.id)/tracks/add", serverBase: server, token: hostToken, body: obj)
+            if !remoteSeeds.isEmpty {
+                let payload = try RoomJSON.encoder.encode(["tracks": remoteSeeds])
+                let obj = try JSONSerialization.jsonObject(with: payload) as? [String: Any] ?? [:]
+                _ = try await requestJSON("POST", path: "/api/v1/rooms/\(room.id)/tracks/add", serverBase: server, token: hostToken, body: obj)
+            }
+
+            // Start playing if anything landed in the queue.
+            if let state = try? await requestJSON("GET", path: "/api/v1/rooms/\(room.id)", serverBase: server, token: hostToken),
+               let roomMap = state["room"] as? [String: Any],
+               let queue = roomMap["queue"] as? [String], !queue.isEmpty {
+                _ = try? await requestJSON("POST", path: "/api/v1/rooms/\(room.id)/play", serverBase: server, token: hostToken, body: [:])
+            }
+        } catch {
+            _ = try? await requestJSON(
+                "DELETE",
+                path: "/api/v1/rooms/\(room.id)",
+                serverBase: server,
+                token: hostToken,
+                timeout: 10
+            )
+            throw error
         }
 
-        // Start playing if anything landed in the queue.
-        if let state = try? await requestJSON("GET", path: "/api/v1/rooms/\(room.id)", serverBase: server, token: hostToken),
-           let roomMap = state["room"] as? [String: Any],
-           let queue = roomMap["queue"] as? [String], !queue.isEmpty {
-            _ = try? await requestJSON("POST", path: "/api/v1/rooms/\(room.id)/play", serverBase: server, token: hostToken, body: [:])
-        }
-        _ = library
-
-        if let idx = saved.firstIndex(where: { $0.id == room.id }) { saved[idx] = savedRoom } else { saved.append(savedRoom) }
         savedRoom.lastJoinedAt = Date()
+        if let idx = saved.firstIndex(where: { $0.id == room.id }) { saved[idx] = savedRoom } else { saved.append(savedRoom) }
         persist()
         activate(savedRoom)
         return savedRoom
@@ -442,6 +522,7 @@ final class RoomsStore {
             repeatOne: snap.playback.repeatOne
         )
         snapshot = snap
+        invalidateQueueCache()
         playerRef?.enterRoomMode()
         playerRef?.playRoomTrack(track, queue: queueTracks, position: 0, autoPlay: true)
     }
@@ -470,10 +551,10 @@ final class RoomsStore {
     func next() { send("next", args: [:]) }
     func previous() { send("prev", args: [:]) }
 
-    /// Starts playback from a random queue entry without reordering the shared
-    /// queue (shuffle-and-play): every listener keeps seeing the same list and
-    /// the following tracks continue in that visible order, exactly like local
-    /// playback. The pick is applied locally right away (the button always gives
+    /// Starts shuffle-and-play for the whole room: the server builds a random
+    /// permutation of the queue and playback walks it, while every listener
+    /// keeps seeing the original list (exactly like shuffle in the library).
+    /// The pick is applied locally right away (the button always gives
     /// feedback) and confirmed by the server; a failed request restores the
     /// previous transport.
     func shuffle() {
@@ -483,17 +564,20 @@ final class RoomsStore {
         }
         guard let room = activeRoom,
               var snap = snapshot,
-              !snap.queue.isEmpty,
-              let pick = Self.randomShufflePick(snap.queue, avoiding: snap.playback.trackID) else { return }
+              !snap.queue.isEmpty else { return }
+        let order = Self.shuffledOrder(snap.queue, avoiding: snap.playback.trackID)
+        guard let pick = order.first else { return }
         let previousPlayback = snap.playback
         let previousLivePosition = livePosition
 
         snap.playback = RoomPlayback(
             trackID: pick, status: "playing", position: 0,
             updatedAtMs: Int64(Date().timeIntervalSince1970 * 1000),
-            repeatOne: snap.playback.repeatOne
+            repeatOne: snap.playback.repeatOne,
+            shuffleOrder: order
         )
         snapshot = snap
+        invalidateQueueCache()
         if let track = queueTracks.first(where: { $0.serverID == pick }) {
             playerRef?.enterRoomMode()
             playerRef?.playRoomTrack(track, queue: queueTracks, position: 0, autoPlay: true)
@@ -511,11 +595,11 @@ final class RoomsStore {
                 guard self.activeRoomID == room.id else { return }
                 if let queue = resp["queue"] as? [String] {
                     self.snapshot?.queue = queue
+                    self.invalidateQueueCache()
                     self.playerRef?.syncRoomQueue(self.queueTracks)
                 }
                 if let raw = resp["playback"] as? [String: Any],
-                   let data = try? JSONSerialization.data(withJSONObject: raw),
-                   let playback = try? RoomJSON.decoder.decode(RoomPlayback.self, from: data) {
+                   let playback = RoomJSON.decodePlayback(raw) {
                     self.applyPlayback(playback, force: false)
                 }
             } catch {
@@ -532,15 +616,13 @@ final class RoomsStore {
         }
     }
 
-    /// Random starting point for shuffle-and-play: never the current entry when
-    /// another one exists, so the control visibly does something.
-    private static func randomShufflePick(_ queue: [String], avoiding current: String?) -> String? {
-        guard let first = queue.first else { return nil }
-        guard queue.count > 1 else { return first }
-        if let current, queue.contains(current) {
-            return queue.filter { $0 != current }.randomElement()
-        }
-        return queue.randomElement()
+    /// A random permutation of the queue that does not start on the current
+    /// entry when an alternative exists, so the control visibly does something.
+    private static func shuffledOrder(_ queue: [String], avoiding current: String?) -> [String] {
+        var order = queue.shuffled()
+        guard order.count > 1, let current, order[0] == current else { return order }
+        order.swapAt(0, Int.random(in: 1..<order.count))
+        return order
     }
 
     func toggleRepeat() {
@@ -640,9 +722,13 @@ final class RoomsStore {
         if let cached = tickets[track.id], cached.expiry > now.addingTimeInterval(30) {
             return cached.url
         }
+        // A retry after a playback failure must also invalidate the server-side
+        // cached CDN URL, not just the local ticket.
+        let wantsFresh = freshTicketRequests.remove(track.id) != nil
+        let freshQuery = wantsFresh ? "&fresh=1" : ""
         let resp: [String: Any] = try await requestJSON(
             "GET",
-            path: "/api/v1/rooms/\(room.id)/ticket?trackID=\(track.serverID)",
+            path: "/api/v1/rooms/\(room.id)/ticket?trackID=\(track.serverID)\(freshQuery)",
             token: room.tokenForControl
         )
         guard let path = resp["url"] as? String, let expires = resp["expiresIn"] as? Double,
@@ -817,7 +903,10 @@ final class RoomsStore {
 
     /// Keeps AVPlayer within ~2.5 s of the authoritative transport position.
     private func reconcile() {
-        guard connection == .online, let player = playerRef, player.isRoomMode,
+        // Only while audio is actually playing locally: during loading, after a
+        // failed load, or while paused, syncing the playhead would run the
+        // progress timer forward with no sound behind it.
+        guard connection == .online, let player = playerRef, player.isRoomMode, player.isPlaying,
               snapshot?.playback.status == "playing" else { return }
         let serverPos = livePosition
         if abs(serverPos - player.currentTime) > 2.5 {
@@ -831,29 +920,37 @@ final class RoomsStore {
             role = message.role ?? "guest"
             if let room = message.room {
                 snapshot = room
+                invalidateQueueCache()
+                if let rev = message.queueRev { lastQueueRev = rev }
                 applyPlayback(room.playback, force: true)
             }
             if let n = message.listeners { listeners = n }
             pruneSelection()
         case .state:
+            // A retransmitted/out-of-order snapshot must not roll the queue back.
+            if let rev = message.queueRev, let last = lastQueueRev, rev < last { return }
+            if let rev = message.queueRev { lastQueueRev = rev }
             guard var snap = snapshot else { return }
             if let pb = message.playback {
                 snap.playback = pb
                 if let q = message.queueIDs { snap.queue = q }
                 snapshot = snap
+                invalidateQueueCache()
                 applyPlayback(pb, force: false)
             }
             if let n = message.listeners { listeners = n }
             pruneSelection()
         case .queue:
+            if let rev = message.queueRev, let last = lastQueueRev, rev < last { return }
+            if let rev = message.queueRev { lastQueueRev = rev }
             guard var snap = snapshot else { return }
             if let tracks = message.tracks { snap.tracks = tracks }
             if let q = message.queueIDs { snap.queue = q }
             snapshot = snap
+            invalidateQueueCache()
             playerRef?.syncRoomQueue(queueTracks)
             pruneSelection()
-            if let pb = message.raw["playback"] as? [String: Any], let data = try? JSONSerialization.data(withJSONObject: pb),
-               let parsed = try? RoomJSON.decoder.decode(RoomPlayback.self, from: data) {
+            if let parsed = message.playback {
                 applyPlayback(parsed, force: false)
             }
         case .presence:
@@ -921,6 +1018,8 @@ final class RoomsStore {
         let serverPos = pb.status == "playing" ? livePosition : pb.position
         switch pb.status {
         case "playing":
+            // A load/retry is already in flight: do not restart it from zero.
+            if player.isLoading { return }
             if !player.isPlaying {
                 if abs(player.currentTime - serverPos) > 2.5 { player.syncPosition(serverPos) }
                 player.resumeFromRoom()
@@ -943,8 +1042,12 @@ final class RoomsStore {
     func upload(file: URL, track: Track, serverBase: String, roomID: String, token: String) async throws -> [String: Any] {
         let attrs = try? FileManager.default.attributesOfItem(atPath: file.path)
         let size = (attrs?[.size] as? Int64) ?? 0
-        guard size < 100 * 1024 * 1024 else {
-            throw RoomError.tooLarge("Файл «\(track.displayTitle)» больше 100 МБ — на сервер не загружен")
+        // The server advertises its cap in /api/v1/info; fall back to the
+        // historical 100 MB when the field is missing.
+        let limitMB = await resolveUploadLimit(serverBase: serverBase)
+        let limitBytes = limitMB * 1024 * 1024
+        guard size < limitBytes else {
+            throw RoomError.tooLarge("Файл «\(track.displayTitle)» больше \(limitMB) МБ — на сервер не загружен")
         }
         guard let url = Self.uploadURL(base: serverBase, roomID: roomID, track: track) else { throw RoomError.invalidServer }
         var request = URLRequest(url: url)
@@ -1024,7 +1127,38 @@ final class RoomsStore {
         guard (resp["product"] as? String) == "soundlink-server" else {
             throw RoomError.server("По этому адресу не сервер SoundLink")
         }
+        applyLimits(resp, serverBase: base)
+        if uploadLimitMB[base] == nil {
+            uploadLimitMB[base] = Self.defaultUploadLimitMB
+        }
         return resp
+    }
+
+    // MARK: - Server limits
+
+    /// Stores the upload cap advertised by `/api/v1/info` for one server.
+    private func applyLimits(_ resp: [String: Any], serverBase: String) {
+        guard let limits = resp["limits"] as? [String: Any] else { return }
+        if let mb = limits["maxUploadMB"] as? Int, mb > 0 {
+            uploadLimitMB[serverBase] = Int64(mb)
+        } else if let mb = limits["maxUploadMB"] as? Double, mb > 0 {
+            uploadLimitMB[serverBase] = Int64(mb)
+        }
+    }
+
+    /// Upload cap for a server, fetched lazily from `/api/v1/info` when the
+    /// address was not probed yet. A server that does not advertise a cap gets
+    /// the default cached as well, so later uploads cost no extra request.
+    private func resolveUploadLimit(serverBase: String) async -> Int64 {
+        if let known = uploadLimitMB[serverBase] { return known }
+        guard let resp = try? await requestJSON("GET", path: "/api/v1/info", serverBase: serverBase, token: nil, timeout: 8) else {
+            // Network failure: do not cache, retry with the next upload.
+            return Self.defaultUploadLimitMB
+        }
+        applyLimits(resp, serverBase: serverBase)
+        let value = uploadLimitMB[serverBase] ?? Self.defaultUploadLimitMB
+        uploadLimitMB[serverBase] = value
+        return value
     }
 
     private static func validate(_ data: Data, _ response: URLResponse) throws {

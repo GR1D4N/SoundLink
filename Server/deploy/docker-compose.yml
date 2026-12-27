@@ -13,10 +13,21 @@ services:
       SL_DATA_DIR: /data
       SL_TLS_MODE: "off"            # TLS terminates at Caddy
       SL_BASE_URL: https://${SL_DOMAIN}
+      # Only Caddy (compose bridge network) may set X-Forwarded-For/Host.
+      # Add CIDRs here if another proxy/CDN sits in front of Caddy.
+      SL_TRUSTED_PROXIES: "172.16.0.0/12"
       SL_IDLE_TTL: 10m
       SL_TICKET_TTL: 15m
       SL_MAX_UPLOAD_MB: 100
       SL_CREATE_PER_HOUR: 12
+      # Limits and toggles (uncomment to override the defaults from README §6):
+      # SL_ALLOW_PRIVATE_SOURCES: "1"   # SSRF guard off: private/loopback sources
+      # SL_MAX_TRACKS: "1000"
+      # SL_UPLOAD_PER_HOUR: "60"
+      # SL_MAX_ROOM_MEDIA_MB: "512"
+      # SL_MAX_ROOMS: "500"
+      # SL_MAX_PLAYLIST: "300"
+      # SL_LOG_REQUESTS: "1"            # access log without query strings
       # Local files for trusted installs only: mount the music folder below and
       # uncomment to let room hosts read it (server-wide, no per-room switch).
       # SL_ALLOW_LOCAL_FILES: "1"
@@ -28,12 +39,25 @@ services:
       test: ["CMD", "wget", "-qO-", "http://127.0.0.1:8090/healthz"]
       interval: 30s
       timeout: 5s
+      retries: 3
+      start_period: 20s
+    mem_limit: 1g
+    cpus: 1.0
+    logging:
+      driver: json-file
+      options:
+        max-size: "10m"
+        max-file: "3"
 
   caddy:
     image: caddy:2-alpine
     restart: unless-stopped
+    depends_on:
+      server:
+        condition: service_healthy
     environment:
       SL_DOMAIN: ${SL_DOMAIN}
+      SL_ACME_EMAIL: ${SL_ACME_EMAIL}
     ports:
       - "80:80"
       - "443:443"
@@ -42,6 +66,13 @@ services:
       - caddy-data:/data
       - caddy-config:/config
     networks: [soundlink]
+    mem_limit: 128m
+    cpus: 0.5
+    logging:
+      driver: json-file
+      options:
+        max-size: "10m"
+        max-file: "3"
 
 volumes:
   soundlink-data:

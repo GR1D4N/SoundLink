@@ -12,24 +12,42 @@ final class StreamSocket: NSObject, URLSessionWebSocketDelegate {
     }
 
     private let url: URL
+    private let token: String
     private var task: URLSessionWebSocketTask?
     private var session: URLSession?
     private var stopped = false
+    /// Binary audio frames handed to URLSession but not yet sent. Frames above
+    /// the limits are dropped instead of piling up in URLSession's queue: ADTS
+    /// is self-synchronising, so a lost chunk is a small audio glitch, while an
+    /// unbounded backlog turns a slow uplink into minutes of latency.
+    private var inFlightBytes = 0
+    private var inFlightFrames = 0
+    private static let maxInFlightBytes = 512 * 1024
+    private static let maxInFlightFrames = 64
 
     var onMessage: ((StreamSocketMessage) -> Void)?
     var onStateChange: ((State) -> Void)?
 
-    init?(url: URL) {
+    init(url: URL, token: String) {
         self.url = url
+        self.token = token
         super.init()
     }
 
     func start() {
         stopped = false
+        inFlightBytes = 0
+        inFlightFrames = 0
         let cfg = URLSessionConfiguration.default
         cfg.timeoutIntervalForRequest = 10
         session = URLSession(configuration: cfg, delegate: self, delegateQueue: nil)
-        let t = session!.webSocketTask(with: url)
+        var request = URLRequest(url: url)
+        // Tokens go in the handshake header; the query string is logged by
+        // reverse proxies and should stay free of secrets.
+        if !token.isEmpty {
+            request.setValue("Bearer \(token)", forHTTPHeaderField: "Authorization")
+        }
+        let t = session!.webSocketTask(with: request)
         task = t
         onStateChange?(.connecting)
         t.resume()
@@ -45,17 +63,34 @@ final class StreamSocket: NSObject, URLSessionWebSocketDelegate {
         }
     }
 
-    /// Sends one binary audio chunk (broadcaster ingest only).
-    func send(data: Data) {
-        guard let task else { return }
-        task.send(.data(data)) { [weak self] error in
-            guard let error, (error as NSError).code != NSURLErrorCancelled else { return }
-            Task { @MainActor in self?.fail(error) }
+    /// Sends one binary audio chunk (broadcaster ingest only). Returns false
+    /// when the frame was dropped because too much audio is already in flight.
+    @discardableResult
+    func send(data: Data) -> Bool {
+        guard let task else { return false }
+        let bytes = data.count
+        if inFlightBytes + bytes > Self.maxInFlightBytes || inFlightFrames >= Self.maxInFlightFrames {
+            return false
         }
+        inFlightBytes += bytes
+        inFlightFrames += 1
+        task.send(.data(data)) { [weak self] error in
+            Task { @MainActor in
+                guard let self else { return }
+                self.inFlightBytes = max(0, self.inFlightBytes - bytes)
+                self.inFlightFrames = max(0, self.inFlightFrames - 1)
+                if let error, (error as NSError).code != NSURLErrorCancelled {
+                    self.fail(error)
+                }
+            }
+        }
+        return true
     }
 
     func finish() {
         stopped = true
+        inFlightBytes = 0
+        inFlightFrames = 0
         task?.cancel(with: .goingAway, reason: nil)
         session?.invalidateAndCancel()
         task = nil
@@ -91,6 +126,8 @@ final class StreamSocket: NSObject, URLSessionWebSocketDelegate {
     private func fail(_ error: Error) {
         guard !stopped else { return }
         stopped = true
+        inFlightBytes = 0
+        inFlightFrames = 0
         task?.cancel()
         session?.finishTasksAndInvalidate()
         task = nil

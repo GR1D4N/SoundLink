@@ -199,6 +199,13 @@ final class AudioCapture {
         restoreOriginalInput()
     }
 
+    /// Puts the previously selected system input back if a broadcast switched
+    /// it and never restored it (e.g. the process is terminating). Safe to call
+    /// when capture never changed the device.
+    func restoreOriginalInputIfNeeded() {
+        restoreOriginalInput()
+    }
+
     /// Enables/disables local monitoring of the captured input.
     func setMonitoring(_ enabled: Bool) {
         isMonitoring = enabled

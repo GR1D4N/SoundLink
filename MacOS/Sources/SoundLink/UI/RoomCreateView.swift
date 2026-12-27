@@ -338,8 +338,7 @@ struct RoomCreateView: View {
                     collaborative: collaborative,
                     sources: sourceList,
                     localTracks: localTracks,
-                    localFiles: localFileURLs,
-                    library: store
+                    localFiles: localFileURLs
                 )
                 if let storeError = rooms.lastError {
                     errorMessage = storeError

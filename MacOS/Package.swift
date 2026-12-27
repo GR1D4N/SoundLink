@@ -13,6 +13,11 @@ let package = Package(
         .executableTarget(
             name: "SoundLink",
             path: "Sources/SoundLink"
+        ),
+        .testTarget(
+            name: "SoundLinkTests",
+            dependencies: ["SoundLink"],
+            path: "Tests/SoundLinkTests"
         )
     ],
     swiftLanguageModes: [.v5]

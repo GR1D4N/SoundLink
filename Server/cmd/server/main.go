@@ -19,6 +19,7 @@ import (
 
 	"soundlink/server/internal/config"
 	"soundlink/server/internal/extract"
+	"soundlink/server/internal/netguard"
 	"soundlink/server/internal/room"
 	"soundlink/server/internal/server"
 )
@@ -49,8 +50,14 @@ func main() {
 		StreamTTL: cfg.StreamTTL,
 		Secret:    cfg.Secret,
 		TicketTTL: cfg.TicketTTL,
+		MaxTracks: cfg.MaxTracks,
+		MaxRooms:  cfg.MaxRooms,
 	})
 	ex := extract.New(cfg.YtdlpPath, cfg.MaxPlaylist)
+	// All outbound fetches (probes, configs, VK, redirects) go through the
+	// SSRF-guarded client; private addresses are opt-in via
+	// SL_ALLOW_PRIVATE_SOURCES.
+	ex.SetHTTPClient(netguard.New(cfg.AllowPrivateSources))
 	srv := server.New(cfg, mgr, ex)
 
 	if !ex.HasTool() {

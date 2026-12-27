@@ -9,6 +9,7 @@ import (
 
 	"soundlink/server/internal/extract"
 	"soundlink/server/internal/model"
+	"soundlink/server/internal/netguard"
 	"soundlink/server/internal/room"
 )
 
@@ -21,13 +22,17 @@ func (s *Server) localFilesAllowed(role room.Role) bool {
 }
 
 // prepareTracks normalizes client-submitted tracks before they enter a room.
-// HTTP(S) sources pass through; local sources are accepted only when allowLocal
-// is set and the file exists on the server. Anything else is rejected explicitly
-// instead of being stored as a permanently unplayable track.
-func prepareTracks(tracks []model.Track, allowLocal, serverAllowsLocal bool) ([]model.Track, error) {
+// HTTP(S) sources must pass netguard validation (unless the instance opts into
+// private sources); local sources are accepted only when allowLocal is set and
+// the file exists on the server. Anything else is rejected explicitly instead
+// of being stored as a permanently unplayable track.
+func (s *Server) prepareTracks(tracks []model.Track, allowLocal bool) ([]model.Track, error) {
 	out := make([]model.Track, 0, len(tracks))
 	for _, t := range tracks {
 		if isHTTPURL(t.SourceURL) {
+			if err := netguard.ValidateSourceURL(t.SourceURL, s.cfg.AllowPrivateSources); err != nil {
+				return nil, fmt.Errorf("%w: %v", room.ErrBadRequest, err)
+			}
 			out = append(out, t)
 			continue
 		}
@@ -35,7 +40,7 @@ func prepareTracks(tracks []model.Track, allowLocal, serverAllowsLocal bool) ([]
 			return nil, fmt.Errorf("%w: неподдерживаемый sourceURL %q", room.ErrBadRequest, t.SourceURL)
 		}
 		if !allowLocal {
-			if serverAllowsLocal {
+			if s.cfg.AllowLocalFiles {
 				return nil, extract.ErrLocalFilesHostOnly
 			}
 			return nil, extract.ErrLocalFilesDisabled

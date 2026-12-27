@@ -1,9 +1,6 @@
 package room
 
 import (
-	"crypto/hmac"
-	"crypto/sha256"
-	"encoding/hex"
 	"encoding/json"
 	"errors"
 	"log"
@@ -12,8 +9,15 @@ import (
 	"sort"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"time"
+
+	"soundlink/server/internal/ids"
+	"soundlink/server/internal/ticket"
 )
+
+// defaultSaveDebounce is used when ManagerOptions.SaveDebounce is zero.
+const defaultSaveDebounce = 300 * time.Millisecond
 
 // Options configures the Manager.
 type ManagerOptions struct {
@@ -22,17 +26,47 @@ type ManagerOptions struct {
 	StreamTTL time.Duration
 	Secret    []byte
 	TicketTTL time.Duration
+
+	// SaveDebounce coalesces room writes triggered by mutations: the first
+	// change schedules a write, further changes restart the timer. Zero selects
+	// the default (300ms); a negative value disables coalescing and persists
+	// every mutation synchronously.
+	SaveDebounce time.Duration
+
+	// MaxTracks caps the number of tracks per room (0 = unlimited). It is
+	// propagated to every room constructed by the manager.
+	MaxTracks int
+
+	// MaxRooms caps how many rooms stay resident in memory. Sleeping rooms
+	// without listeners are evicted to disk (LRU by last activity) when the
+	// limit is exceeded (0 = unlimited).
+	MaxRooms int
 }
 
 // Manager owns all rooms: creation, lookup, persistence, idle sleeping and
 // stream tickets. Rooms are independent; the manager only schedules shared
 // resources (the tick loop and the idle sweeper).
 type Manager struct {
-	mu    sync.RWMutex
-	rooms map[string]*Room
-	opts  ManagerOptions
-	quit  chan struct{}
-	done  chan struct{}
+	mu       sync.RWMutex
+	rooms    map[string]*Room
+	loading  map[string]*sync.WaitGroup // singleflight for Wake disk loads
+	opts     ManagerOptions
+	signer   *ticket.Signer
+	quit     chan struct{}
+	done     chan struct{}
+	running  atomic.Bool
+	stopOnce sync.Once
+
+	// saveMu serialises all room writes: two goroutines never write the same
+	// room file concurrently, and every write goes through a unique temp file.
+	saveMu sync.Mutex
+
+	// tmu guards the debounce timers and the dirty set. It is separate from
+	// saveMu so scheduling never waits for an in-flight disk write.
+	tmu     sync.Mutex
+	timers  map[string]*time.Timer
+	dirty   map[string]*Room
+	stopped bool
 
 	// Broadcast sinks, wired by the realtime layer before Run/Load. Called
 	// outside room locks; must be cheap and non-blocking.
@@ -41,11 +75,18 @@ type Manager struct {
 }
 
 func NewManager(opts ManagerOptions) *Manager {
+	if opts.SaveDebounce == 0 {
+		opts.SaveDebounce = defaultSaveDebounce
+	}
 	return &Manager{
-		rooms: map[string]*Room{},
-		opts:  opts,
-		quit:  make(chan struct{}),
-		done:  make(chan struct{}),
+		rooms:   map[string]*Room{},
+		loading: map[string]*sync.WaitGroup{},
+		opts:    opts,
+		signer:  ticket.New(opts.Secret),
+		quit:    make(chan struct{}),
+		done:    make(chan struct{}),
+		timers:  map[string]*time.Timer{},
+		dirty:   map[string]*Room{},
 	}
 }
 
@@ -63,16 +104,22 @@ func (m *Manager) mediaDir(id string) string {
 	return filepath.Join(m.opts.DataDir, "media", id)
 }
 
-// wire installs the manager's persistence+broadcast hooks on a room.
+// roomOptions builds the per-room options consistently on every path.
+func (m *Manager) roomOptions() Options {
+	return Options{StreamTTL: m.opts.StreamTTL, DataDir: m.opts.DataDir, MaxTracks: m.opts.MaxTracks}
+}
+
+// wire installs the manager's persistence+broadcast hooks on a room. Both are
+// invoked by the room after r.mu is released, so they may call Snapshot.
 func (m *Manager) wire(r *Room) {
 	r.onState = func() {
-		m.Flush(r)
+		m.scheduleSave(r)
 		if m.OnState != nil {
 			m.OnState(r)
 		}
 	}
 	r.onQueue = func() {
-		m.Flush(r)
+		m.scheduleSave(r)
 		if m.OnQueue != nil {
 			m.OnQueue(r)
 		}
@@ -104,7 +151,7 @@ func (m *Manager) Load() error {
 			log.Printf("room parse: %s: %v", e.Name(), err)
 			continue
 		}
-		r, err := FromDoc(&d, Options{StreamTTL: m.opts.StreamTTL, DataDir: m.opts.DataDir})
+		r, err := FromDoc(&d, m.roomOptions())
 		if err != nil {
 			log.Printf("room init: %s: %v", e.Name(), err)
 			continue
@@ -122,13 +169,35 @@ func (m *Manager) Load() error {
 
 // Run starts the background tick + idle sweep loop. Stop terminates it.
 func (m *Manager) Run() {
+	m.running.Store(true)
 	go m.loop()
 }
 
-// Stop ends the background loop and flushes every room to disk.
+// Stop ends the background loop, cancels pending debounce timers and flushes
+// every dirty room to disk. It is safe to call without Run.
 func (m *Manager) Stop() {
-	close(m.quit)
-	<-m.done
+	m.stopOnce.Do(func() { close(m.quit) })
+	if m.running.Load() {
+		<-m.done
+	}
+
+	m.tmu.Lock()
+	m.stopped = true
+	for id, t := range m.timers {
+		t.Stop()
+		delete(m.timers, id)
+	}
+	pending := make([]*Room, 0, len(m.dirty))
+	for id, r := range m.dirty {
+		delete(m.dirty, id)
+		pending = append(pending, r)
+	}
+	m.tmu.Unlock()
+
+	for _, r := range pending {
+		m.Flush(r)
+	}
+	m.FlushAll()
 }
 
 func (m *Manager) loop() {
@@ -158,9 +227,9 @@ func (m *Manager) loop() {
 	}
 }
 
-// sleepIdle freezes rooms nobody listened to for IdleTTL and persists them.
-// The room object stays in memory (transport state is tiny); the resolved
-// CDN-URL cache is dropped. This is the "room falls asleep" behavior.
+// sleepIdle freezes rooms nobody listened to for IdleTTL and persists them,
+// then trims the in-memory set down to MaxRooms. The resolved CDN-URL cache is
+// dropped on sleep. This is the "room falls asleep" behavior.
 func (m *Manager) sleepIdle() {
 	m.mu.RLock()
 	rooms := make([]*Room, 0, len(m.rooms))
@@ -169,19 +238,105 @@ func (m *Manager) sleepIdle() {
 	}
 	m.mu.RUnlock()
 	for _, r := range rooms {
-		if asleep, _ := r.Asleep(m.opts.IdleTTL); asleep {
-			continue
-		}
+		// MarkSleepIfIdle is the single authority: it ignores rooms with
+		// listeners and rooms that are already asleep. (An Asleep pre-check
+		// here would always be true for idle rooms and skip the flag flip, so
+		// nothing would ever be marked sleeping.)
 		if was := r.MarkSleepIfIdle(m.opts.IdleTTL); was {
 			m.Flush(r)
 			log.Printf("room %s idle-slept", r.ID())
 		}
 	}
+	m.evictOverflow()
+}
+
+// evictOverflow drops the least recently active sleeping rooms from memory
+// until at most MaxRooms remain. Rooms with listeners are never evicted; if
+// there are not enough candidates the excess is only reported.
+func (m *Manager) evictOverflow() {
+	limit := m.opts.MaxRooms
+	if limit <= 0 {
+		return
+	}
+	m.mu.RLock()
+	rooms := make([]*Room, 0, len(m.rooms))
+	for _, r := range m.rooms {
+		rooms = append(rooms, r)
+	}
+	m.mu.RUnlock()
+	excess := len(rooms) - limit
+	if excess <= 0 {
+		return
+	}
+	type candidate struct {
+		room *Room
+		last time.Time
+	}
+	candidates := make([]candidate, 0, len(rooms))
+	for _, r := range rooms {
+		if !r.EvictionCandidate(m.opts.IdleTTL) {
+			continue
+		}
+		candidates = append(candidates, candidate{room: r, last: r.LastActivity()})
+	}
+	sort.Slice(candidates, func(i, j int) bool { return candidates[i].last.Before(candidates[j].last) })
+
+	evicted := 0
+	for _, c := range candidates {
+		if evicted >= excess {
+			break
+		}
+		if m.evictRoom(c.room) {
+			evicted++
+		}
+	}
+	if evicted < excess {
+		log.Printf("room eviction: %d over SL_MAX_ROOMS (%d), only %d idle rooms evictable; rooms with listeners are kept", excess, limit, evicted)
+	}
+}
+
+// evictRoom removes a single room from memory after persisting its final state.
+// The room file stays on disk: Wake reads it back on demand.
+func (m *Manager) evictRoom(r *Room) bool {
+	id := r.ID()
+	m.mu.Lock()
+	// Re-check under the map lock: a concurrent Wake would have touched the
+	// room, making it no longer idle.
+	if m.rooms[id] != r || !r.EvictionCandidate(m.opts.IdleTTL) {
+		m.mu.Unlock()
+		return false
+	}
+	delete(m.rooms, id)
+	m.mu.Unlock()
+
+	m.tmu.Lock()
+	if t := m.timers[id]; t != nil {
+		t.Stop()
+		delete(m.timers, id)
+	}
+	pending := m.dirty[id] == r
+	delete(m.dirty, id)
+	m.tmu.Unlock()
+
+	// Only rewrite a file that is already current; an untouched room keeps the
+	// version created by the last flush/Create. The room is no longer in the
+	// map, so this write bypasses the liveness check on purpose.
+	if pending {
+		if err := m.save(r); err != nil {
+			log.Printf("room %s persist before eviction: %v", id, err)
+		}
+	} else if _, err := os.Stat(m.roomPath(id)); err != nil {
+		if err := m.save(r); err != nil {
+			log.Printf("room %s persist before eviction: %v", id, err)
+		}
+	}
+	log.Printf("room %s evicted from memory", id)
+	return true
 }
 
 // Create builds and persists a new room.
 func (m *Manager) Create(name string, collaborative bool) (*Room, error) {
-	r := New(name, collaborative, Options{StreamTTL: m.opts.StreamTTL, DataDir: m.opts.DataDir})
+	r := New(name, collaborative, m.roomOptions())
 	m.wire(r)
 	m.mu.Lock()
 	m.rooms[r.ID()] = r
@@ -194,16 +349,55 @@ func (m *Manager) Create(name string, collaborative bool) (*Room, error) {
 
 // Wake returns the room by id (memory or disk), touching activity. The
 // disk-on-demand load makes an evicted instance serve any room it can read.
+// Concurrent wakes of the same evicted id share one disk read (singleflight).
 func (m *Manager) Wake(id string) (*Room, bool) {
 	if !validID(id) {
 		return nil, false
 	}
 	m.mu.Lock()
-	defer m.mu.Unlock()
 	if r := m.rooms[id]; r != nil {
+		m.mu.Unlock()
 		r.Touch()
 		return r, true
 	}
+	if wg := m.loading[id]; wg != nil {
+		// Somebody is already reading this room from disk: wait for the
+		// result instead of issuing a second read.
+		m.mu.Unlock()
+		wg.Wait()
+		m.mu.RLock()
+		r := m.rooms[id]
+		m.mu.RUnlock()
+		if r == nil {
+			return nil, false
+		}
+		r.Touch()
+		return r, true
+	}
+	wg := &sync.WaitGroup{}
+	wg.Add(1)
+	m.loading[id] = wg
+	m.mu.Unlock()
+
+	r, ok := m.loadRoom(id)
+
+	m.mu.Lock()
+	delete(m.loading, id)
+	if ok {
+		m.rooms[id] = r
+	}
+	m.mu.Unlock()
+	wg.Done()
+
+	if !ok {
+		return nil, false
+	}
+	r.Touch()
+	return r, true
+}
+
+// loadRoom reads and validates a room document from disk (no locks held).
+func (m *Manager) loadRoom(id string) (*Room, bool) {
 	raw, err := os.ReadFile(m.roomPath(id))
 	if err != nil {
 		return nil, false
@@ -212,13 +406,11 @@ func (m *Manager) Wake(id string) (*Room, bool) {
 	if err := json.Unmarshal(raw, &d); err != nil || d.Room.ID != id {
 		return nil, false
 	}
-	r, err := FromDoc(&d, Options{StreamTTL: m.opts.StreamTTL, DataDir: m.opts.DataDir})
+	r, err := FromDoc(&d, m.roomOptions())
 	if err != nil {
 		return nil, false
 	}
 	m.wire(r)
-	m.rooms[id] = r
-	r.Touch()
 	return r, true
 }
 
@@ -235,16 +427,38 @@ func (m *Manager) Delete(id string) error {
 	m.mu.Lock()
 	delete(m.rooms, id)
 	m.mu.Unlock()
+
+	// Drop any pending debounced write first, then take the write lock so a
+	// callback that already started cannot resurrect the file afterwards.
+	m.tmu.Lock()
+	if t := m.timers[id]; t != nil {
+		t.Stop()
+		delete(m.timers, id)
+	}
+	delete(m.dirty, id)
+	m.tmu.Unlock()
+
+	m.saveMu.Lock()
+	defer m.saveMu.Unlock()
 	if err := os.Remove(m.roomPath(id)); err != nil && !errors.Is(err, os.ErrNotExist) {
 		return err
 	}
 	return os.RemoveAll(m.mediaDir(id))
 }
 
-// Flush persists the room best-effort (logging failures).
+// Flush persists the room synchronously (logging failures) and cancels any
+// pending debounced write for it.
 func (m *Manager) Flush(r *Room) {
-	if err := m.save(r); err != nil {
-		log.Printf("room %s persist: %v", r.ID(), err)
+	id := r.ID()
+	m.tmu.Lock()
+	if t := m.timers[id]; t != nil {
+		t.Stop()
+		delete(m.timers, id)
+	}
+	delete(m.dirty, id)
+	m.tmu.Unlock()
+	if err := m.persistIfLive(r); err != nil {
+		log.Printf("room %s persist: %v", id, err)
 	}
 }
 
@@ -261,20 +475,106 @@ func (m *Manager) FlushAll() {
 	}
 }
 
+// scheduleSave coalesces mutation-driven writes. A negative SaveDebounce
+// persists synchronously; otherwise the room is marked dirty and a single
+// restartable timer writes it once the changes settle.
+func (m *Manager) scheduleSave(r *Room) {
+	if m.opts.SaveDebounce < 0 {
+		m.Flush(r)
+		return
+	}
+	id := r.ID()
+	m.mu.RLock()
+	_, live := m.rooms[id]
+	m.mu.RUnlock()
+	if !live {
+		// Deleted/evicted rooms are not written back from stale hooks.
+		return
+	}
+	m.tmu.Lock()
+	defer m.tmu.Unlock()
+	if m.stopped {
+		return
+	}
+	m.dirty[id] = r
+	if t := m.timers[id]; t != nil {
+		t.Reset(m.opts.SaveDebounce)
+		return
+	}
+	m.timers[id] = time.AfterFunc(m.opts.SaveDebounce, func() { m.debouncedSave(id, r) })
+}
+
+// debouncedSave is the timer callback: consume the dirty mark and write once.
+func (m *Manager) debouncedSave(id string, r *Room) {
+	m.tmu.Lock()
+	delete(m.timers, id)
+	if m.stopped {
+		m.tmu.Unlock()
+		return
+	}
+	pending := m.dirty[id] == r
+	delete(m.dirty, id)
+	m.tmu.Unlock()
+	if !pending {
+		return
+	}
+	if err := m.persistIfLive(r); err != nil {
+		log.Printf("room %s persist: %v", id, err)
+	}
+}
+
+// save writes the room through a unique temp file and an atomic rename. The
+// write lock is taken before the liveness check so a Delete that already
+// removed the file cannot be undone by a late debounce callback.
 func (m *Manager) save(r *Room) error {
-	if err := os.MkdirAll(filepath.Join(m.opts.DataDir, "rooms"), 0o750); err != nil {
+	m.saveMu.Lock()
+	defer m.saveMu.Unlock()
+	return m.writeRoom(r)
+}
+
+// persistIfLive is save for paths that must not resurrect a deleted room.
+func (m *Manager) persistIfLive(r *Room) error {
+	m.saveMu.Lock()
+	defer m.saveMu.Unlock()
+	m.mu.RLock()
+	live := m.rooms[r.ID()] == r
+	m.mu.RUnlock()
+	if !live {
+		return nil
+	}
+	return m.writeRoom(r)
+}
+
+func (m *Manager) writeRoom(r *Room) error {
+	dir := filepath.Join(m.opts.DataDir, "rooms")
+	if err := os.MkdirAll(dir, 0o750); err != nil {
 		return err
 	}
 	raw, err := json.MarshalIndent(r.Doc(), "", "  ")
 	if err != nil {
 		return err
 	}
-	path := m.roomPath(r.ID())
-	tmp := path + ".tmp"
-	if err := os.WriteFile(tmp, raw, 0o600); err != nil {
+	f, err := os.CreateTemp(dir, r.ID()+".*.tmp")
+	if err != nil {
 		return err
 	}
-	return os.Rename(tmp, path)
+	tmp := f.Name()
+	_, err = f.Write(raw)
+	if cerr := f.Close(); err == nil {
+		err = cerr
+	}
+	if err == nil {
+		err = os.Chmod(tmp, 0o600)
+	}
+	if err != nil {
+		os.Remove(tmp)
+		return err
+	}
+	if err := os.Rename(tmp, m.roomPath(r.ID())); err != nil {
+		os.Remove(tmp)
+		return err
+	}
+	return nil
 }
 
 // EnsureMediaDir creates the upload directory for a room.
@@ -290,77 +590,53 @@ func (m *Manager) MediaPath(roomID, fileName string) string {
 
 // ---------------------------------------------------------------- tickets --
 
-// ticketSign computes HMAC(secret, parts...|exp).
-func (m *Manager) ticketSign(exp int64, parts ...string) []byte {
-	mac := hmac.New(sha256.New, m.opts.Secret)
-	for _, p := range parts {
-		mac.Write([]byte(p))
-		mac.Write([]byte{0})
-	}
-	var buf [8]byte
-	for i := 0; i < 8; i++ {
-		buf[i] = byte(exp >> (8 * (7 - i)))
-	}
-	mac.Write(buf[:])
-	return mac.Sum(nil)
-}
-
-// TicketFor creates a stream ticket grant: hex HMAC prefix + expiry.
+// TicketFor creates a stream ticket grant: hex HMAC prefix + expiry, using the
+// manager's default ticket lifetime.
 // The ticket grants anonymous (no bearer) access to /stream for its lifetime —
 // AVPlayer cannot send Authorization headers.
 func (m *Manager) TicketFor(roomID, trackID string) (token string, exp int64) {
-	exp = time.Now().Add(m.opts.TicketTTL).Unix()
-	sum := m.ticketSign(exp, roomID, trackID)
-	return hex.EncodeToString(sum)[:32], exp
+	return m.TicketForWithTTL(roomID, trackID, m.opts.TicketTTL)
+}
+
+// TicketForWithTTL is TicketFor with an explicit lifetime. Long tracks need a
+// ticket that outlives the media so seeking near the end never hits an expired
+// grant. A non-positive ttl falls back to the configured default.
+func (m *Manager) TicketForWithTTL(roomID, trackID string, ttl time.Duration) (token string, exp int64) {
+	if ttl <= 0 {
+		ttl = m.opts.TicketTTL
+	}
+	return m.signer.Sign(ttl, roomID, trackID)
 }
 
 // VerifyTicket validates a stream grant (constant time, expiry enforced).
 func (m *Manager) VerifyTicket(roomID, trackID, token string, exp int64) bool {
-	if exp < time.Now().Unix() {
-		return false
-	}
-	want := hex.EncodeToString(m.ticketSign(exp, roomID, trackID)[:16])
-	return hmac.Equal([]byte(want), []byte(strings.ToLower(token)))
+	return m.signer.Verify(token, exp, roomID, trackID)
 }
 
 // URITicket signs one HLS sub-resource (segment, key, nested playlist) so the
 // rewritten playlist can reference the proxy without exposing upstream URLs.
 func (m *Manager) URITicket(roomID, trackID, uri string) (token string, exp int64) {
-	exp = time.Now().Add(m.opts.TicketTTL).Unix()
-	sum := m.ticketSign(exp, roomID, trackID, "uri", uri)
-	return hex.EncodeToString(sum)[:32], exp
+	return m.signer.Sign(m.opts.TicketTTL, roomID, trackID, "uri", uri)
 }
 
 // VerifyURITicket validates an HLS sub-resource grant.
 func (m *Manager) VerifyURITicket(roomID, trackID, uri, token string, exp int64) bool {
-	if exp < time.Now().Unix() {
-		return false
-	}
-	want := hex.EncodeToString(m.ticketSign(exp, roomID, trackID, "uri", uri)[:16])
-	return hmac.Equal([]byte(want), []byte(strings.ToLower(token)))
+	return m.signer.Verify(token, exp, roomID, trackID, "uri", uri)
 }
 
 // validID guards path joining against traversal: room ids are exactly 12 base62.
 func validID(id string) bool {
-	if len(id) != 12 {
-		return false
-	}
-	for _, c := range id {
-		if !strings.ContainsRune(alphabet, c) {
-			return false
-		}
-	}
-	return true
+	return ids.ValidID(id, 12)
 }
 
 // RoomIDs returns a sorted snapshot of in-memory rooms (admin/debug).
 func (m *Manager) RoomIDs() []string {
 	m.mu.RLock()
 	defer m.mu.RUnlock()
-	ids := make([]string, 0, len(m.rooms))
+	roomIDs := make([]string, 0, len(m.rooms))
 	for id := range m.rooms {
-		ids = append(ids, id)
+		roomIDs = append(roomIDs, id)
 	}
-	sort.Strings(ids)
-	return ids
+	sort.Strings(roomIDs)
+	return roomIDs
 }

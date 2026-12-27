@@ -25,7 +25,7 @@ final class RoomSocket: NSObject, URLSessionWebSocketDelegate {
 
     func start() {
         stopped = false
-        guard let ws = Self.wsURL(base: room.base, roomID: room.id, token: room.tokenForControl) else {
+        guard let ws = Self.wsURL(base: room.base, roomID: room.id) else {
             onStateChange?(.disconnected(reason: "Некорректный адрес сервера"))
             return
         }
@@ -34,7 +34,13 @@ final class RoomSocket: NSObject, URLSessionWebSocketDelegate {
         // this (the server pings, and RoomsStore watches pong liveness).
         cfg.timeoutIntervalForRequest = 10
         session = URLSession(configuration: cfg, delegate: self, delegateQueue: nil)
-        let t = session!.webSocketTask(with: ws)
+        var request = URLRequest(url: ws)
+        // The token travels in the header, never in the query string (query
+        // strings end up in reverse-proxy access logs).
+        if !room.tokenForControl.isEmpty {
+            request.setValue("Bearer \(room.tokenForControl)", forHTTPHeaderField: "Authorization")
+        }
+        let t = session!.webSocketTask(with: request)
         task = t
         onStateChange?(.connecting)
         t.resume()
@@ -117,12 +123,11 @@ final class RoomSocket: NSObject, URLSessionWebSocketDelegate {
         Task { @MainActor in self.fail(error) }
     }
 
-    private static func wsURL(base: String, roomID: String, token: String) -> URL? {
+    private static func wsURL(base: String, roomID: String) -> URL? {
         guard var comps = URLComponents(string: base + "/api/v1/rooms/\(roomID)/ws") else { return nil }
-        let scheme = comps.scheme?.lowercased()
-        if scheme == "https" { comps.scheme = "wss" }
-        if scheme == "http" { comps.scheme = "ws" }
-        comps.queryItems = [URLQueryItem(name: "token", value: token)]
+        if comps.scheme?.lowercased() == "https" { comps.scheme = "wss" }
+        if comps.scheme?.lowercased() == "http" { comps.scheme = "ws" }
+        comps.queryItems = nil
         return comps.url
     }
 }

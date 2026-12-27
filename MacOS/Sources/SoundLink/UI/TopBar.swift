@@ -12,12 +12,10 @@ struct TopBar: View {
         !store.linkInput.trimmed.isEmpty && !store.isAdding
     }
 
-    /// Build string revealed under the app title on a triple click.
+    /// Version revealed under the app title on a triple click.
     private var buildVersionText: String {
         let info = Bundle.main.infoDictionary
-        let short = info?["CFBundleShortVersionString"] as? String ?? "0.0.0"
-        let build = info?["CFBundleVersion"] as? String ?? "0"
-        return "\(short) (\(build))"
+        return info?["CFBundleShortVersionString"] as? String ?? "0.0.0"
     }
 
     var body: some View {

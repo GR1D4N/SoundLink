@@ -7,7 +7,6 @@ package stream
 
 import (
 	"crypto/hmac"
-	"crypto/rand"
 	"crypto/sha256"
 	"crypto/subtle"
 	"encoding/hex"
@@ -16,6 +15,8 @@ import (
 	"strings"
 	"sync"
 	"time"
+
+	"soundlink/server/internal/ids"
 )
 
 // Role of a caller resolved from its token.
@@ -47,8 +48,6 @@ var (
 	ErrNickTaken  = errors.New("nick already taken")
 	ErrNotLive    = errors.New("stream is not live")
 )
-
-const alphabet = "0123456789ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz"
 
 // maxChat bounds the persisted/broadcast history per stream.
 const maxChat = 300
@@ -95,31 +94,11 @@ type Stream struct {
 	onSave func()
 }
 
-func randomToken(n int) string {
-	buf := make([]byte, n)
-	if _, err := rand.Read(buf); err != nil {
-		panic("crypto/rand unavailable: " + err.Error())
-	}
-	out := make([]byte, n)
-	for i, b := range buf {
-		out[i] = alphabet[int(b)%len(alphabet)]
-	}
-	return string(out)
-}
-
 // NewID creates the unguessable public stream identifier.
-func NewID() string { return randomToken(12) }
+func NewID() string { return ids.New(12) }
 
 func validID(id string) bool {
-	if len(id) != 12 {
-		return false
-	}
-	for _, c := range id {
-		if !strings.ContainsRune(alphabet, c) {
-			return false
-		}
-	}
-	return true
+	return ids.ValidID(id, 12)
 }
 
 // ValidID reports whether id has the exact public stream id shape.
@@ -146,8 +125,8 @@ func newStream(name string, secret []byte) *Stream {
 			ID:        NewID(),
 			Name:      sanitizeName(name),
 			CreatedAt: now,
-			GuestTok:  randomToken(24),
-			HostTok:   randomToken(32),
+			GuestTok:  ids.New(24),
+			HostTok:   ids.New(32),
 			Users:     map[string]userRecord{},
 			Chat:      []Message{},
 		},
@@ -277,7 +256,7 @@ func (s *Stream) Login(nick string) (string, error) {
 		s.mu.Unlock()
 		return "", ErrNickTaken
 	}
-	token := randomToken(24)
+	token := ids.New(24)
 	s.d.Users[key] = userRecord{
 		Nick:      nick,
 		TokenHash: s.hashToken(token),

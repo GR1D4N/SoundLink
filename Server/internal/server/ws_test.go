@@ -2,13 +2,17 @@ package server
 
 import (
 	"encoding/json"
+	"fmt"
+	"net"
 	"net/http"
+	"reflect"
 	"strings"
 	"testing"
 	"time"
 
 	"github.com/gorilla/websocket"
 
+	"soundlink/server/internal/config"
 	"soundlink/server/internal/model"
 )
 
@@ -169,3 +173,127 @@ func TestWebSocketQueueBroadcast(t *testing.T) {
 }
 
 func ptr(f float64) *float64 { return &f }
+
+// A client that stops reading must be disconnected once its send buffer
+// overflows: silently dropping messages would desync it forever. After the
+// reconnect the welcome snapshot must carry the real queue.
+func TestWebSocketSlowClientIsDisconnected(t *testing.T) {
+	e := newTestEnv(t)
+	id, host, guest, _ := e.createRoom("Slow", true)
+
+	// Seed the room so every queue broadcast is large.
+	seed := make([]model.Track, 0, 40)
+	for i := 0; i < 40; i++ {
+		seed = append(seed, model.Track{
+			Title:     fmt.Sprintf("seed-%03d-%s", i, strings.Repeat("s", 2048)),
+			SourceURL: fmt.Sprintf("%s/seed-%d.mp3", e.upstream.URL, i),
+			IsDirect:  true,
+		})
+	}
+	if resp, _ := e.do("POST", "/api/v1/rooms/"+id+"/tracks/add", host, map[string]any{"tracks": seed}); resp.StatusCode != http.StatusOK {
+		t.Fatalf("seed add: %d", resp.StatusCode)
+	}
+
+	conn, _, err := e.dialWS(id, guest)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer conn.Close()
+	readMsg(t, conn, "welcome", 5*time.Second)
+
+	// Shrink the receive window so the server's write pump blocks quickly.
+	if tcp, ok := conn.UnderlyingConn().(*net.TCPConn); ok {
+		_ = tcp.SetReadBuffer(4096)
+	}
+
+	// One large queue broadcast stalls the write pump...
+	burst := make([]model.Track, 0, 100)
+	for i := 0; i < 100; i++ {
+		burst = append(burst, model.Track{
+			Title:     fmt.Sprintf("burst-%03d-%s", i, strings.Repeat("b", 8192)),
+			SourceURL: fmt.Sprintf("%s/burst-%d.mp3", e.upstream.URL, i),
+			IsDirect:  true,
+		})
+	}
+	if resp, _ := e.do("POST", "/api/v1/rooms/"+id+"/tracks/add", host, map[string]any{"tracks": burst}); resp.StatusCode != http.StatusOK {
+		t.Fatalf("burst add: %d", resp.StatusCode)
+	}
+	// ...and the following 200 state broadcasts overflow the 128-message buffer.
+	for i := 0; i < 200; i++ {
+		e.do("POST", "/api/v1/rooms/"+id+"/seek", host, map[string]any{"position": float64(i % 30)})
+	}
+
+	// The server must close this socket instead of dropping messages.
+	_ = conn.SetReadDeadline(time.Now().Add(15 * time.Second))
+	var closedErr error
+	for {
+		if _, _, err := conn.ReadMessage(); err != nil {
+			closedErr = err
+			break
+		}
+	}
+	if ne, ok := closedErr.(net.Error); ok && ne.Timeout() {
+		t.Fatal("server never closed the slow client")
+	}
+
+	// Reconnect: the welcome snapshot matches the authoritative state.
+	conn2, _, err := e.dialWS(id, host)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer conn2.Close()
+	welcome := readMsg(t, conn2, "welcome", 5*time.Second)
+	_, state := e.do("POST", "/api/v1/rooms/"+id+"/seek", host, map[string]any{"position": 0})
+	roomInfo, _ := welcome["room"].(map[string]any)
+	if !reflect.DeepEqual(roomInfo["queue"], state["queue"]) {
+		t.Fatalf("reconnect queue mismatch: welcome=%v state=%v", roomInfo["queue"], state["queue"])
+	}
+	if welcome["queueRev"] != state["queueRev"] {
+		t.Fatalf("reconnect queueRev mismatch: welcome=%v state=%v", welcome["queueRev"], state["queueRev"])
+	}
+}
+
+// The WS addURL command must apply the same SSRF pre-flight as the REST route.
+func TestWebSocketAddURLRejectsPrivateSources(t *testing.T) {
+	blocked := newTestEnvWithConfig(t, func(cfg *config.Config) {
+		cfg.AllowPrivateSources = false
+	})
+	id, host, _, _ := blocked.createRoom("WS-SSRF", true)
+	conn, _, err := blocked.dialWS(id, host)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer conn.Close()
+	readMsg(t, conn, "welcome", 3*time.Second)
+
+	if err := conn.WriteJSON(map[string]any{
+		"type": "cmd", "ref": "ssrf", "name": "addURL",
+		"args": map[string]any{"url": blocked.upstream.URL + "/a.mp3"},
+	}); err != nil {
+		t.Fatal(err)
+	}
+	msg := readMsg(t, conn, "error", 3*time.Second)
+	if msg["ref"] != "ssrf" || msg["code"] != "bad_request" {
+		t.Fatalf("private addURL: %+v", msg)
+	}
+
+	// With private sources enabled the same URL is accepted.
+	allowed := newTestEnv(t)
+	id2, host2, _, _ := allowed.createRoom("WS-OK", true)
+	conn2, _, err := allowed.dialWS(id2, host2)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer conn2.Close()
+	readMsg(t, conn2, "welcome", 3*time.Second)
+	if err := conn2.WriteJSON(map[string]any{
+		"type": "cmd", "ref": "ok", "name": "addURL",
+		"args": map[string]any{"url": allowed.upstream.URL + "/a.mp3"},
+	}); err != nil {
+		t.Fatal(err)
+	}
+	ack := readMsg(t, conn2, "ack", 3*time.Second)
+	if ack["ref"] != "ok" {
+		t.Fatalf("allowed addURL: %+v", ack)
+	}
+}

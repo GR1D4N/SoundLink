@@ -56,8 +56,29 @@ final class AudioPlayer {
     /// Track whose stream URL is being refreshed by re-resolving it (YouTube/VK expired URLs).
     @ObservationIgnored private var streamRetryTrackID: UUID?
     @ObservationIgnored private var streamRetryAttempts: Int = 0
+    /// Room-stream retries: each wait gives the server time to discard the
+    /// cached CDN URL and run a fresh extraction before the item reloads.
+    @ObservationIgnored private var roomRetryTask: Task<Void, Never>?
+    @ObservationIgnored private static let roomRetryDelays: [Double] = [0.5, 1.0, 2.0, 3.0]
+    /// A fresh (re-extracted) resolution is attempted at most once per track.
+    @ObservationIgnored private var roomFreshAttempted = false
     /// Playback position to restore once a freshly resolved stream becomes ready.
     @ObservationIgnored private var resumeAfterReload: Double?
+
+    // MARK: Playback mode
+    //
+    // Exactly one mode is active at a time. Room and live modes own transport
+    // controls; the library mode is the plain local player.
+
+    enum PlaybackMode: Equatable {
+        case library
+        case room
+        case live
+    }
+
+    private(set) var mode: PlaybackMode = .library
+    var isRoomMode: Bool { mode == .room }
+    var isLiveStream: Bool { mode == .live }
 
     // MARK: Room mode
     //
@@ -75,7 +96,30 @@ final class AudioPlayer {
     /// Resolves the server-proxied (ticketed) URL for room tracks; returns nil
     /// for tracks the room layer does not own.
     @ObservationIgnored var roomStreamResolver: ((Track) async throws -> URL?)?
-    private(set) var isRoomMode = false
+    /// How the room layer should reload a failed item. The server returns
+    /// classified statuses: 403 = ticket, 503 = upstream not ready, 502 =
+    /// source needs a fresh resolution.
+    enum RoomStreamReload: Equatable {
+        case sameURL
+        case newTicket
+        case fresh
+    }
+    @ObservationIgnored var roomStreamRetry: ((UUID, RoomStreamReload) -> Bool)?
+
+    /// Status → reload strategy mapping shared with the tests. The server
+    /// contract is defined in internal/server/stream.go: 403 is reserved for
+    /// the ticket, 503 means upstream_not_ready, 502 means source_unavailable.
+    static func roomReloadAction(forHTTPStatus status: Int?) -> RoomStreamReload? {
+        guard let status else { return nil }
+        switch status {
+        case 403: return .newTicket
+        case 503: return .sameURL
+        case 502: return .fresh
+        case 408, 429: return .sameURL
+        case 500...599: return .sameURL
+        default: return nil
+        }
+    }
 
     // MARK: Live stream mode
     //
@@ -87,7 +131,6 @@ final class AudioPlayer {
     @ObservationIgnored var liveStreamURLProvider: (() async throws -> URL)?
     /// Called when the live item fails or ends so the store can rejoin.
     @ObservationIgnored var liveStreamRecoveryHandler: (() -> Void)?
-    private(set) var isLiveStream = false
     @ObservationIgnored private var didReportLiveError = false
 
     init() {
@@ -109,9 +152,15 @@ final class AudioPlayer {
         // Starting a library track detaches the room projection (the room
         // itself stays joined in the sidebar; its clock freezes server-side)
         // and stops live-stream listening.
-        if isRoomMode || isLiveStream {
-            isLiveStream = false
+        switch mode {
+        case .room:
+            exitRoomMode()
             onLocalUserPlay?()
+        case .live:
+            exitLiveStreamMode()
+            onLocalUserPlay?()
+        case .library:
+            break
         }
         streamRetryTrackID = nil
         streamRetryAttempts = 0
@@ -187,6 +236,8 @@ final class AudioPlayer {
     func stop() {
         loadTask?.cancel()
         artworkTask?.cancel()
+        roomRetryTask?.cancel()
+        roomRetryTask = nil
         statusObservation?.invalidate()
         statusObservation = nil
         player.pause()
@@ -200,6 +251,7 @@ final class AudioPlayer {
         didFinishCurrent = false
         streamRetryTrackID = nil
         streamRetryAttempts = 0
+        roomFreshAttempted = false
         resumeAfterReload = nil
         MPNowPlayingInfoCenter.default().nowPlayingInfo = nil
         MPNowPlayingInfoCenter.default().playbackState = .stopped
@@ -281,12 +333,14 @@ final class AudioPlayer {
 
     /// Enables room mode; controls route through `roomCommandHandler`.
     func enterRoomMode() {
-        isRoomMode = true
+        mode = .room
     }
 
     /// Leaves room mode and clears playback (the room's audio must stop with it).
+    /// No-op when a room is not the active mode.
     func exitRoomMode() {
-        isRoomMode = false
+        guard mode == .room else { return }
+        mode = .library
         streamRetryTrackID = nil
         streamRetryAttempts = 0
         stop()
@@ -295,11 +349,15 @@ final class AudioPlayer {
     }
 
     /// Loads a room track at the server transport position without sending a
-    /// command back to the server.
-    func playRoomTrack(_ track: Track, queue: [Track], position: Double, autoPlay: Bool) {
-        streamRetryTrackID = nil
-        streamRetryAttempts = 0
-        resumeAfterReload = nil
+    /// command back to the server. `keepRetryState` is used by the ticket
+    /// refresh path, which must not reset the one-attempt-per-track budget.
+    func playRoomTrack(_ track: Track, queue: [Track], position: Double, autoPlay: Bool, keepRetryState: Bool = false) {
+        if !keepRetryState {
+            streamRetryTrackID = nil
+            streamRetryAttempts = 0
+            roomFreshAttempted = false
+            resumeAfterReload = nil
+        }
         self.queue = queue.isEmpty ? [track] : queue
         if let idx = self.queue.firstIndex(where: { $0.id == track.id }) {
             queueIndex = idx
@@ -329,7 +387,7 @@ final class AudioPlayer {
     }
 
     func resumeFromRoom() {
-        resumeLocal(restartIfNeeded: false)
+        resumeLocal(restartIfNeeded: true)
     }
 
     func pauseFromRoom() {
@@ -347,14 +405,17 @@ final class AudioPlayer {
     /// carries only the display title; the real URL is resolved on every load
     /// through `liveStreamURLProvider` (tickets are short-lived).
     func playLiveStream(title: String, artist: String) {
-        let wasLive = isLiveStream
-        if isRoomMode {
-            isRoomMode = false
-            isLiveStream = true
-            // Detach the room projection without treating this as local playback.
+        let wasLive = mode == .live
+        if mode == .room {
+            // Room → live: stop the room item first, then switch the mode and
+            // let the room detach. Live mode is already set when the hook runs,
+            // so the stream layer does not mistake this for local playback.
+            exitRoomMode()
+            mode = .live
             onLocalUserPlay?()
+        } else {
+            mode = .live
         }
-        isLiveStream = true
         if !wasLive { didReportLiveError = false }
         streamRetryTrackID = nil
         streamRetryAttempts = 0
@@ -372,9 +433,11 @@ final class AudioPlayer {
         loadCurrent(autoPlay: true)
     }
 
-    /// Leaves live-stream mode and clears the item.
+    /// Leaves live-stream mode and clears the item. No-op when live playback is
+    /// not the active mode.
     func exitLiveStreamMode() {
-        isLiveStream = false
+        guard mode == .live else { return }
+        mode = .library
         stop()
         queue = []
         queueIndex = 0
@@ -442,9 +505,12 @@ final class AudioPlayer {
         if !isSameTrack {
             streamRetryTrackID = nil
             streamRetryAttempts = 0
+            roomFreshAttempted = false
         }
 
         loadTask?.cancel()
+        roomRetryTask?.cancel()
+        roomRetryTask = nil
         let shouldLoadArtwork = !keepPresentation || currentArtwork == nil
         if shouldLoadArtwork {
             artworkTask?.cancel()
@@ -475,10 +541,14 @@ final class AudioPlayer {
                 guard self.currentTrack?.id == trackID else { return }
                 self.startPlayback(url: url, track: track, autoPlay: autoPlay, reloadArtwork: shouldLoadArtwork)
                 // Watchdog: if the item never becomes ready, surface an error.
-                try? await Task.sleep(nanoseconds: 20_000_000_000)
+                // Room loads include a server-side yt-dlp run + readiness probe,
+                // so they get a longer budget.
+                let watchdog: UInt64 = self.isRoomMode ? 35 : 20
+                try? await Task.sleep(nanoseconds: watchdog * 1_000_000_000)
                 guard !Task.isCancelled else { return }
                 if self.currentTrack?.id == trackID, self.isLoading {
-                    self.fail(message: "Поток не отвечает уже 20 секунд. Проверьте подключение к интернету и попробуйте снова.")
+                    if self.isRoomMode, self.scheduleRoomRetry(trackID: trackID, action: .sameURL) { return }
+                    self.fail(message: "Поток не отвечает уже \(watchdog) секунд. Проверьте подключение к интернету и попробуйте снова.")
                 }
             } catch is CancellationError {
                 // Superseded by another load.
@@ -490,6 +560,9 @@ final class AudioPlayer {
                 } else {
                     message = PlaybackErrorDescriber.describe(error: error, track: track).message
                 }
+                // A room track is retried with the same ticket/URL before the
+                // failure reaches the UI.
+                if self.isRoomMode, self.scheduleRoomRetry(trackID: trackID, action: .sameURL) { return }
                 self.fail(message: message, error: error)
             }
         }
@@ -643,6 +716,18 @@ final class AudioPlayer {
             String(describing: underlying)
         )
 
+        // A room stream goes through the server's ticket proxy. The server now
+        // classifies failures: 403 = ticket, 503 = upstream not ready (retry
+        // the same URL), 502 = source needs a fresh resolution.
+        if isRoomMode {
+            if let action = roomRetryAction(info: info, error: underlying),
+               scheduleRoomRetry(trackID: trackID, action: action) {
+                return
+            }
+            fail(message: info.message, error: underlying)
+            return
+        }
+
         // YouTube/VK stream URLs expire or occasionally resolve to a 403 URL: re-resolve a
         // fresh stream URL a limited number of times before failing and auto-skipping.
         if let failedTrack, info.isRetryable {
@@ -672,10 +757,92 @@ final class AudioPlayer {
         fail(message: info.message, error: underlying)
     }
 
+    /// Maps a room playback failure to the reload strategy implied by the
+    /// server contract (see internal/server/stream.go):
+    /// 403 = ticket → new ticket; 503 = upstream_not_ready → same URL;
+    /// 502 = source_unavailable → fresh resolution.
+    private func roomRetryAction(info: PlaybackErrorDescriber.Info, error: Error?) -> RoomStreamReload? {
+        if let status = info.httpStatus {
+            return Self.roomReloadAction(forHTTPStatus: status)
+        }
+        if looksLikeResourceUnavailable(error: error) { return .sameURL }
+        if info.isRetryable { return .sameURL }
+        return nil
+    }
+
+    /// Schedules the next room-stream reload with backoff. Returns false when
+    /// the attempt budget is exhausted (the caller then surfaces the error).
+    private func scheduleRoomRetry(trackID: UUID, action: RoomStreamReload) -> Bool {
+        guard let retry = roomStreamRetry else { return false }
+        if streamRetryTrackID != trackID {
+            streamRetryTrackID = trackID
+            streamRetryAttempts = 0
+            roomFreshAttempted = false
+        }
+        guard streamRetryAttempts < Self.roomRetryDelays.count else { return false }
+        var effective = action
+        switch action {
+        case .fresh:
+            // One re-extraction per track; repeating it only creates young,
+            // non-playable YouTube URLs and a yt-dlp storm.
+            guard !roomFreshAttempted else { return false }
+            roomFreshAttempted = true
+        case .sameURL, .newTicket:
+            // The last attempt is reserved for a fresh resolution when the
+            // same URL has not started working.
+            if streamRetryAttempts == Self.roomRetryDelays.count - 1, !roomFreshAttempted {
+                roomFreshAttempted = true
+                effective = .fresh
+            }
+        }
+        let delay = Self.roomRetryDelays[streamRetryAttempts]
+        streamRetryAttempts += 1
+        NSLog(
+            "SoundLink: room stream retry %d/%d (%@) for %@ in %.1fs",
+            streamRetryAttempts,
+            Self.roomRetryDelays.count,
+            String(describing: effective),
+            trackID.uuidString,
+            delay
+        )
+        // The UI stays in "loading" while the retry is pending; the timer does
+        // not advance because nothing is playing.
+        isLoading = true
+        isPlaying = false
+        roomRetryTask?.cancel()
+        roomRetryTask = Task { [weak self] in
+            try? await Task.sleep(nanoseconds: UInt64(delay * 1_000_000_000))
+            guard !Task.isCancelled, let self, self.currentTrack?.id == trackID else { return }
+            if self.isRoomMode, retry(trackID, effective) { return }
+            self.fail(message: "Не удалось запустить поток трека. Попробуйте воспроизвести его ещё раз.")
+        }
+        return true
+    }
+
+    /// True when AVFoundation reports the resource as temporarily gone without
+    /// an HTTP status. Unlike an HTTP 403 this is not a ticket problem.
+    private func looksLikeResourceUnavailable(error: Error?) -> Bool {
+        guard let error else { return false }
+        var queue: [NSError] = [error as NSError]
+        var seen = Set<ObjectIdentifier>()
+        var texts: [String] = []
+        while let next = queue.popLast() {
+            guard seen.insert(ObjectIdentifier(next)).inserted else { continue }
+            texts.append(next.localizedDescription)
+            if let d = next.userInfo["NSDescription"] as? String { texts.append(d) }
+            if let d = next.userInfo[NSLocalizedDescriptionKey] as? String { texts.append(d) }
+            if let u = next.userInfo[NSUnderlyingErrorKey] as? NSError { queue.append(u) }
+        }
+        let text = texts.joined(separator: " ").lowercased()
+        return text.contains("resource unavailable") || text.contains("resource is not available")
+    }
+
     private func fail(message: String, error: Error? = nil) {
         isLoading = false
         isPlaying = false
         player.pause()
+        roomRetryTask?.cancel()
+        roomRetryTask = nil
         let failedTrack = currentTrack
         let underlying = error ?? player.currentItem?.error
         if let underlying {
@@ -689,8 +856,8 @@ final class AudioPlayer {
 
         // Auto-skip: a playback error moves on to the next queue item instead of stopping.
         // In a room the server transport keeps its own clock; a client-local load
-        // error must not skip the track for everyone — show the error and let the
-        // room advance (or the user choose next).
+        // error must not skip the track for everyone. The item stays marked as
+        // failed so the projection neither resumes it nor advances the timer.
         if isRoomMode {
             errorMessage = message
             updateNowPlaying()

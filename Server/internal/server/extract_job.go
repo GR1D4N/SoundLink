@@ -32,10 +32,12 @@ func (s *Server) extractInBackground(rm *room.Room, rawURL string, allowLocal bo
 		}
 		for id, st := range res.Streams {
 			if len(id) == 36 { // server-minted UUIDs only
-				rm.SetResolved(id, st)
+				// Publish the URL only after it has been probed: a fresh
+				// googlevideo link 403s for the first ~1–2 seconds.
+				s.sm.Seed(ctx, rm, id, st)
 			}
 		}
-		rm.AddTracks(res.Tracks, true)
+		rm.AddTracks(res.Tracks)
 	}()
 }
 

@@ -2,6 +2,7 @@
 package server
 
 import (
+	"bufio"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -10,6 +11,7 @@ import (
 	"net"
 	"net/http"
 	"os"
+	"path/filepath"
 	"strconv"
 	"strings"
 	"sync"
@@ -17,7 +19,9 @@ import (
 
 	"soundlink/server/internal/config"
 	"soundlink/server/internal/extract"
+	"soundlink/server/internal/ids"
 	"soundlink/server/internal/model"
+	"soundlink/server/internal/netguard"
 	"soundlink/server/internal/room"
 	"soundlink/server/internal/stream"
 )
@@ -32,9 +36,16 @@ type Server struct {
 	sm      *streamProxy
 	live    *liveHub
 
+	// httpc is the guarded client for every outbound fetch made on behalf of
+	// a user (stream proxy, HLS sub-resources, redirects).
+	httpc *http.Client
+	// trusted holds the pre-parsed SL_TRUSTED_PROXIES networks.
+	trusted []*net.IPNet
+
 	startTime      time.Time
 	createLimiter  *rateLimiter
 	extractLimiter *rateLimiter
+	uploadLimiter  *rateLimiter
 	onceLog        sync.Once
 }
 
@@ -44,9 +55,12 @@ func New(cfg *config.Config, mgr *room.Manager, ex *extract.Extractor) *Server {
 		mgr:            mgr,
 		stm:            stream.NewManager(stream.Options{DataDir: cfg.DataDir, Secret: cfg.Secret, TicketTTL: cfg.TicketTTL}),
 		ex:             ex,
+		httpc:          netguard.New(cfg.AllowPrivateSources),
+		trusted:        parseTrustedProxies(cfg.TrustedProxies),
 		startTime:      time.Now(),
 		createLimiter:  newRateLimiter(cfg.CreatePerHr, time.Hour),
 		extractLimiter: newRateLimiter(cfg.ExtractPerMn, time.Minute),
+		uploadLimiter:  newRateLimiter(cfg.UploadPerHr, time.Hour),
 	}
 	s.hub = newHub(s)
 	s.chatHub = newChatHub(s)
@@ -100,6 +114,44 @@ func (s *Server) Handler() http.Handler {
 
 // ------------------------------------------------------------ middleware ---
 
+// loggingWriter records the response status while preserving the optional
+// interfaces (Flusher, Hijacker) used by WebSocket upgrades and streaming, so
+// wrapping a request never changes its behavior.
+type loggingWriter struct {
+	http.ResponseWriter
+	status int
+}
+
+func (l *loggingWriter) WriteHeader(code int) {
+	if l.status == 0 {
+		l.status = code
+	}
+	l.ResponseWriter.WriteHeader(code)
+}
+
+func (l *loggingWriter) Write(b []byte) (int, error) {
+	if l.status == 0 {
+		l.status = http.StatusOK
+	}
+	return l.ResponseWriter.Write(b)
+}
+
+func (l *loggingWriter) Flush() {
+	if f, ok := l.ResponseWriter.(http.Flusher); ok {
+		f.Flush()
+	}
+}
+
+func (l *loggingWriter) Hijack() (net.Conn, *bufio.ReadWriter, error) {
+	h, ok := l.ResponseWriter.(http.Hijacker)
+	if !ok {
+		return nil, nil, errors.New("response writer does not support hijacking")
+	}
+	return h.Hijack()
+}
+
+func (l *loggingWriter) Unwrap() http.ResponseWriter { return l.ResponseWriter }
+
 func (s *Server) withMiddleware(next http.Handler) http.Handler {
 	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		// Security + CORS headers on every response.
@@ -121,7 +173,19 @@ func (s *Server) withMiddleware(next http.Handler) http.Handler {
 				log.Printf("WARNING: TLS is off — set SL_TLS_MODE=acme|file for production (API tokens and audio would travel in clear text)")
 			})
 		}
-		next.ServeHTTP(w, r)
+		// Access logging never includes tokens or the query string: those may
+		// carry bearer secrets (stream tickets, ?token=).
+		lw := &loggingWriter{ResponseWriter: w}
+		start := time.Now()
+		next.ServeHTTP(lw, r)
+		if lw.status == 0 {
+			lw.status = http.StatusOK
+		}
+		elapsed := time.Since(start).Round(time.Millisecond)
+		switch {
+		case s.cfg.LogRequests || lw.status >= http.StatusInternalServerError:
+			log.Printf("%s %s %d %s", r.Method, r.URL.Path, lw.status, elapsed)
+		}
 	})
 }
 
@@ -157,6 +221,8 @@ func errToHTTP(w http.ResponseWriter, err error) {
 		writeErr(w, http.StatusBadRequest, "bad_request", "Очередь пуста")
 	case errors.Is(err, extract.ErrInvalidURL):
 		writeErr(w, http.StatusBadRequest, "bad_request", "Не удалось распознать ссылку")
+	case errors.Is(err, netguard.ErrBlockedSource):
+		writeErr(w, http.StatusBadRequest, "bad_request", "Источник недоступен: "+err.Error())
 	case errors.Is(err, extract.ErrNothingFound):
 		writeErr(w, http.StatusUnprocessableEntity, "extract_failed", "В ссылке не найдено аудио")
 	case errors.Is(err, extract.ErrUnsupported):
@@ -177,9 +243,14 @@ func errToHTTP(w http.ResponseWriter, err error) {
 		writeErr(w, http.StatusBadRequest, "bad_request", msg)
 	case errors.Is(err, errRateLimited):
 		writeErr(w, http.StatusTooManyRequests, "rate_limited", "Слишком много запросов, попробуйте позже")
+	case errors.Is(err, extract.ErrToolFailed):
+		// Network/tooling failures while talking to a source are the only
+		// gateway-grade errors; anything else is a server bug.
+		log.Printf("extract failed: %v", err)
+		writeErr(w, http.StatusBadGateway, "extract_failed", "Не удалось обработать источник")
 	default:
 		log.Printf("server error: %v", err)
-		writeErr(w, http.StatusBadGateway, "extract_failed", "Не удалось обработать источник")
+		writeErr(w, http.StatusInternalServerError, "server_error", "Внутренняя ошибка сервера")
 	}
 }
 
@@ -214,18 +285,83 @@ func bearerToken(r *http.Request) string {
 	return r.URL.Query().Get("token")
 }
 
-func clientIP(r *http.Request) string {
-	if xf := r.Header.Get("X-Forwarded-For"); xf != "" {
-		if i := strings.IndexByte(xf, ','); i > 0 {
-			return xf[:i]
+// parseTrustedProxies turns SL_TRUSTED_PROXIES entries (CIDR or bare IP) into
+// networks. An empty/invalid list simply trusts nobody, so X-Forwarded-* is
+// ignored by default.
+func parseTrustedProxies(entries []string) []*net.IPNet {
+	var out []*net.IPNet
+	for _, raw := range entries {
+		raw = strings.TrimSpace(raw)
+		if raw == "" {
+			continue
 		}
-		return xf
+		if !strings.Contains(raw, "/") {
+			ip := net.ParseIP(raw)
+			if ip == nil {
+				log.Printf("config: ignoring invalid SL_TRUSTED_PROXIES entry %q", raw)
+				continue
+			}
+			bits := 8 * net.IPv6len
+			if v4 := ip.To4(); v4 != nil {
+				ip, bits = v4, 8*net.IPv4len
+			}
+			out = append(out, &net.IPNet{IP: ip, Mask: net.CIDRMask(bits, bits)})
+			continue
+		}
+		_, network, err := net.ParseCIDR(raw)
+		if err != nil {
+			log.Printf("config: ignoring invalid SL_TRUSTED_PROXIES entry %q", raw)
+			continue
+		}
+		out = append(out, network)
 	}
+	return out
+}
+
+// remoteIP is the peer address of the TCP connection (never a header).
+func remoteIP(r *http.Request) string {
 	host, _, err := net.SplitHostPort(r.RemoteAddr)
 	if err != nil {
 		return r.RemoteAddr
 	}
 	return host
+}
+
+// trustsProxy reports whether the direct peer is one of the configured
+// reverse proxies.
+func (s *Server) trustsProxy(ip string) bool {
+	if len(s.trusted) == 0 {
+		return false
+	}
+	parsed := net.ParseIP(strings.TrimSpace(ip))
+	if parsed == nil {
+		return false
+	}
+	for _, network := range s.trusted {
+		if network.Contains(parsed) {
+			return true
+		}
+	}
+	return false
+}
+
+// clientIP resolves the rate-limiting identity. X-Forwarded-For is only
+// honored when the request arrived from a trusted proxy; otherwise a client
+// could forge any IP and dodge the limits.
+func (s *Server) clientIP(r *http.Request) string {
+	peer := remoteIP(r)
+	if s.trustsProxy(peer) {
+		if xf := strings.TrimSpace(r.Header.Get("X-Forwarded-For")); xf != "" {
+			first := xf
+			if i := strings.IndexByte(xf, ','); i > 0 {
+				first = strings.TrimSpace(xf[:i])
+			}
+			if net.ParseIP(first) != nil {
+				return first
+			}
+		}
+	}
+	return peer
 }
 
 // publicRoom strips secrets from a snapshot for API responses.
@@ -248,6 +384,7 @@ func (s *Server) statePayload(rm *room.Room) map[string]any {
 		"playback":   snap.Playback,
 		"queue":      snap.Queue,
 		"queueRev":   rm.QueueRev(),
+		"revision":   rm.Revision(),
 		"listeners":  rm.ListenerCount(),
 		"serverTime": time.Now().UnixMilli(),
 	}
@@ -303,7 +440,46 @@ func (l *rateLimiter) Allow(key string) bool {
 // -------------------------------------------------------------- handlers ---
 
 func (s *Server) handleHealth(w http.ResponseWriter, r *http.Request) {
-	writeJSON(w, http.StatusOK, map[string]any{"ok": true, "uptime": time.Since(s.startTime).Round(time.Second).String()})
+	checks := map[string]any{}
+	healthy := true
+	if err := checkDataDirWritable(s.cfg.DataDir); err != nil {
+		healthy = false
+		checks["dataDir"] = false
+		log.Printf("health: data dir %q is not writable: %v", s.cfg.DataDir, err)
+	} else {
+		checks["dataDir"] = true
+	}
+	checks["ytDlp"] = s.ex != nil && s.ex.HasTool()
+	if s.ex != nil && s.ex.HasTool() {
+		if v := s.ex.Version(); v != "" {
+			checks["ytDlpVersion"] = v
+		}
+	}
+	body := map[string]any{
+		"ok":     healthy,
+		"uptime": time.Since(s.startTime).Round(time.Second).String(),
+		"checks": checks,
+	}
+	if !healthy {
+		writeJSON(w, http.StatusServiceUnavailable, body)
+		return
+	}
+	writeJSON(w, http.StatusOK, body)
+}
+
+// checkDataDirWritable proves the data directory can hold new files (a
+// read-only volume or a full disk must fail readiness, not the first upload).
+func checkDataDirWritable(dir string) error {
+	f, err := os.CreateTemp(dir, ".health-*")
+	if err != nil {
+		return err
+	}
+	name := f.Name()
+	if err := f.Close(); err != nil {
+		os.Remove(name)
+		return err
+	}
+	return os.Remove(name)
 }
 
 func (s *Server) handleInfo(w http.ResponseWriter, r *http.Request) {
@@ -321,7 +497,11 @@ func (s *Server) handleInfo(w http.ResponseWriter, r *http.Request) {
 		"instanceID": s.cfg.InstanceID,
 		"baseUrl":    s.baseURL(r),
 		"features":   features,
-		"time":       time.Now().UnixMilli(),
+		"limits": map[string]any{
+			"maxUploadMB": s.cfg.MaxUploadMB,
+			"maxTracks":   s.cfg.MaxTracks,
+		},
+		"time": time.Now().UnixMilli(),
 	})
 }
 
@@ -335,8 +515,15 @@ func (s *Server) baseURL(r *http.Request) string {
 		scheme = "https"
 	}
 	host := r.Host
-	if h := r.Header.Get("X-Forwarded-Host"); h != "" {
-		host = h
+	// Forwarded headers are attacker-controlled unless they come from a
+	// configured proxy.
+	if s.trustsProxy(remoteIP(r)) {
+		if h := strings.TrimSpace(r.Header.Get("X-Forwarded-Host")); h != "" {
+			host = h
+		}
+		if p := strings.ToLower(strings.TrimSpace(r.Header.Get("X-Forwarded-Proto"))); p == "http" || p == "https" {
+			scheme = p
+		}
 	}
 	return scheme + "://" + host
 }
@@ -348,7 +535,7 @@ func (s *Server) shareURL(r *http.Request, rm *room.Room) string {
 // handleCreateRoom: body {name, collaborative, tracks?, queue?, start?}
 // `start` optionally begins playback immediately.
 func (s *Server) handleCreateRoom(w http.ResponseWriter, r *http.Request) {
-	if !s.createLimiter.Allow("create:" + clientIP(r)) {
+	if !s.createLimiter.Allow("create:" + s.clientIP(r)) {
 		errToHTTP(w, errRateLimited)
 		return
 	}
@@ -370,10 +557,16 @@ func (s *Server) handleCreateRoom(w http.ResponseWriter, r *http.Request) {
 	tracks := body.Tracks
 	if len(tracks) > 0 {
 		var err error
-		if tracks, err = prepareTracks(tracks, s.cfg.AllowLocalFiles, s.cfg.AllowLocalFiles); err != nil {
+		if tracks, err = s.prepareTracks(tracks, s.cfg.AllowLocalFiles); err != nil {
 			errToHTTP(w, err)
 			return
 		}
+	}
+	// Reject over-limit payloads before the room exists so no empty orphan is
+	// left behind (the room-level cap in AddTracks truncates as a backstop).
+	if s.cfg.MaxTracks > 0 && len(tracks) > s.cfg.MaxTracks {
+		writeErr(w, http.StatusRequestEntityTooLarge, "room_full", "В комнате достигнут лимит треков")
+		return
 	}
 	rm, err := s.mgr.Create(body.Name, collab)
 	if err != nil {
@@ -381,7 +574,7 @@ func (s *Server) handleCreateRoom(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	if len(tracks) > 0 {
-		rm.AddTracks(tracks, true)
+		rm.AddTracks(tracks)
 		if len(body.Queue) > 0 {
 			_ = rm.ReorderQueue(body.Queue)
 		}
@@ -513,7 +706,7 @@ func (s *Server) handleRoomTracks(w http.ResponseWriter, r *http.Request) {
 	sub := r.PathValue("sub")
 	switch sub {
 	case "addURL":
-		if !s.extractLimiter.Allow("extract:" + clientIP(r)) {
+		if !s.extractLimiter.Allow("extract:" + s.clientIP(r)) {
 			errToHTTP(w, errRateLimited)
 			return
 		}
@@ -541,9 +734,16 @@ func (s *Server) handleRoomTracks(w http.ResponseWriter, r *http.Request) {
 				errToHTTP(w, err)
 				return
 			}
-		} else if _, err := extract.NormalizeURL(body.URL); err != nil {
-			errToHTTP(w, err)
-			return
+		} else {
+			normalized, err := extract.NormalizeURL(body.URL)
+			if err != nil {
+				errToHTTP(w, err)
+				return
+			}
+			if err := netguard.ValidateSourceURL(normalized.String(), s.cfg.AllowPrivateSources); err != nil {
+				errToHTTP(w, fmt.Errorf("%w: %v", room.ErrBadRequest, err))
+				return
+			}
 		}
 		s.extractInBackground(rm, body.URL, allowLocal)
 		writeJSON(w, http.StatusAccepted, map[string]any{
@@ -563,7 +763,7 @@ func (s *Server) handleRoomTracks(w http.ResponseWriter, r *http.Request) {
 			errToHTTP(w, fmt.Errorf("%w: пустой список треков", room.ErrBadRequest))
 			return
 		}
-		tracks, err := prepareTracks(body.Tracks, s.localFilesAllowed(role), s.cfg.AllowLocalFiles)
+		tracks, err := s.prepareTracks(body.Tracks, s.localFilesAllowed(role))
 		if err != nil {
 			errToHTTP(w, err)
 			return
@@ -573,7 +773,16 @@ func (s *Server) handleRoomTracks(w http.ResponseWriter, r *http.Request) {
 			tracks[i].ID = room.NewTrackID()
 			tracks[i].StreamURL = nil
 		}
-		added := rm.AddTracks(tracks, true)
+		// Hard REST-level guard: AddTracks would truncate, but a client asking
+		// for more than fits must learn why (413) instead of silently losing
+		// tracks.
+		if s.cfg.MaxTracks > 0 {
+			if snap := rm.Snapshot(); len(snap.Tracks)+len(tracks) > s.cfg.MaxTracks {
+				writeErr(w, http.StatusRequestEntityTooLarge, "room_full", "В комнате достигнут лимит треков")
+				return
+			}
+		}
+		added := rm.AddTracks(tracks)
 		writeJSON(w, http.StatusOK, map[string]any{
 			"added": added,
 			"state": s.statePayload(rm),
@@ -643,7 +852,9 @@ func (s *Server) queuePayload(rm *room.Room) map[string]any {
 	}
 }
 
-// handleUpload stores raw audio bytes for a track (host only).
+// handleUpload stores raw audio bytes for a track (host only). The body is
+// streamed into a temp file inside the room's media dir, so even a large
+// upload never sits in memory; the per-room quota is enforced while copying.
 func (s *Server) handleUpload(w http.ResponseWriter, r *http.Request) {
 	rm, role, ok := s.auth(w, r, false)
 	if !ok {
@@ -653,30 +864,89 @@ func (s *Server) handleUpload(w http.ResponseWriter, r *http.Request) {
 		writeErr(w, http.StatusForbidden, "forbidden", "Загружать файлы может только хост")
 		return
 	}
+	if !s.uploadLimiter.Allow("upload:" + s.clientIP(r)) {
+		errToHTTP(w, errRateLimited)
+		return
+	}
+	_, ext := uploadExtension(r)
+	if ext == "" {
+		writeErr(w, http.StatusUnsupportedMediaType, "unsupported_media", "Можно загружать только аудиофайлы")
+		return
+	}
 	maxBytes := s.cfg.MaxUploadMB << 20
-	r.Body = http.MaxBytesReader(w, r.Body, maxBytes)
-	contentType := r.Header.Get("Content-Type")
-	ext := audioExtension(contentType, r.Header.Get("X-Soundlink-Filename"))
-	data, err := io.ReadAll(io.LimitReader(r.Body, maxBytes))
-	if err != nil {
-		writeErr(w, http.StatusRequestEntityTooLarge, "bad_request", fmt.Sprintf("Файл больше лимита (%d МБ)", s.cfg.MaxUploadMB))
+	tooLarge := fmt.Sprintf("Файл больше лимита (%d МБ)", s.cfg.MaxUploadMB)
+	if maxBytes <= 0 || r.ContentLength > maxBytes {
+		writeErr(w, http.StatusRequestEntityTooLarge, "file_too_large", tooLarge)
 		return
 	}
-	if len(data) == 0 {
-		errToHTTP(w, fmt.Errorf("%w: пустой файл", room.ErrBadRequest))
-		return
-	}
-	trackID := room.NewTrackID()
+
 	dir, err := s.mgr.EnsureMediaDir(rm.ID())
 	if err != nil {
 		writeErr(w, http.StatusInternalServerError, "server_error", "Не удалось создать хранилище комнаты")
 		return
 	}
-	fileName := trackID + "." + ext
-	if err := writeFileAtomic(dir+"/"+fileName, data, 0o640); err != nil {
+	quotaFull := fmt.Sprintf("Хранилище комнаты заполнено (лимит %d МБ)", s.cfg.MaxRoomMediaMB)
+	limit := maxBytes
+	quotaCapped := false
+	if quota := s.cfg.MaxRoomMediaMB << 20; quota > 0 {
+		remaining := quota - dirUsage(dir)
+		if remaining <= 0 {
+			writeErr(w, http.StatusRequestEntityTooLarge, "room_quota_exceeded", quotaFull)
+			return
+		}
+		if remaining < limit {
+			limit = remaining
+			quotaCapped = true
+		}
+	}
+
+	trackID := room.NewTrackID()
+	tmp, err := os.CreateTemp(dir, trackID+".*.upload")
+	if err != nil {
 		writeErr(w, http.StatusInternalServerError, "server_error", "Не удалось сохранить файл")
 		return
 	}
+	tmpName := tmp.Name()
+	committed := false
+	defer func() {
+		if !committed {
+			tmp.Close()
+			os.Remove(tmpName)
+		}
+	}()
+
+	written, err := io.Copy(tmp, http.MaxBytesReader(w, r.Body, limit))
+	if err != nil {
+		var tooBig *http.MaxBytesError
+		if errors.As(err, &tooBig) {
+			if quotaCapped {
+				writeErr(w, http.StatusRequestEntityTooLarge, "room_quota_exceeded", quotaFull)
+			} else {
+				writeErr(w, http.StatusRequestEntityTooLarge, "file_too_large", tooLarge)
+			}
+			return
+		}
+		writeErr(w, http.StatusBadRequest, "bad_request", "Не удалось прочитать файл")
+		return
+	}
+	if written == 0 {
+		errToHTTP(w, fmt.Errorf("%w: пустой файл", room.ErrBadRequest))
+		return
+	}
+	if err := tmp.Close(); err != nil {
+		writeErr(w, http.StatusInternalServerError, "server_error", "Не удалось сохранить файл")
+		return
+	}
+	if err := os.Chmod(tmpName, 0o640); err != nil {
+		writeErr(w, http.StatusInternalServerError, "server_error", "Не удалось сохранить файл")
+		return
+	}
+	fileName := trackID + "." + ext
+	if err := os.Rename(tmpName, filepath.Join(dir, fileName)); err != nil {
+		writeErr(w, http.StatusInternalServerError, "server_error", "Не удалось сохранить файл")
+		return
+	}
+	committed = true
 	rm.SetUpload(trackID, fileName)
 	source := "Upload"
 	title := r.URL.Query().Get("title")
@@ -700,8 +970,25 @@ func (s *Server) handleUpload(w http.ResponseWriter, r *http.Request) {
 		IsDirect:  true,
 		AddedAt:   &now,
 	}
-	rm.AddTracks([]model.Track{tr}, true)
+	rm.AddTracks([]model.Track{tr})
 	writeJSON(w, http.StatusCreated, map[string]any{"track": tr, "state": s.statePayload(rm)})
+}
+
+// ticketTTLFor picks the stream-ticket lifetime for a track: at least
+// cfg.TicketTTL, and long enough to cover the whole media plus a 2-minute
+// margin (seeking near the end must not hit an expired grant). Capped at 24h.
+func (s *Server) ticketTTLFor(t model.Track) time.Duration {
+	const maxTicketTTL = 24 * time.Hour
+	ttl := s.cfg.TicketTTL
+	if t.Duration != nil {
+		if need := time.Duration(*t.Duration*float64(time.Second)) + 2*time.Minute; need > ttl {
+			ttl = need
+		}
+	}
+	if ttl > maxTicketTTL {
+		ttl = maxTicketTTL
+	}
+	return ttl
 }
 
 func (s *Server) handleTicket(w http.ResponseWriter, r *http.Request) {
@@ -714,14 +1001,23 @@ func (s *Server) handleTicket(w http.ResponseWriter, r *http.Request) {
 		writeErr(w, http.StatusBadRequest, "bad_request", "Нужен trackID")
 		return
 	}
-	if _, found := rm.TrackByID(trackID); !found {
+	track, found := rm.TrackByID(trackID)
+	if !found {
 		writeErr(w, http.StatusNotFound, "not_found", "Трек не найден")
 		return
 	}
-	token, exp := s.mgr.TicketFor(rm.ID(), trackID)
+	// `fresh=1` is the client's retry path after a playback failure: forget the
+	// cached signed CDN URL (and the negative-cache marker) so the next stream
+	// request runs a fresh extraction instead of serving the same dead link.
+	if r.URL.Query().Get("fresh") == "1" {
+		rm.DropResolved(trackID)
+		s.sm.Invalidate(rm.ID(), trackID)
+	}
+	ttl := s.ticketTTLFor(track)
+	token, exp := s.mgr.TicketForWithTTL(rm.ID(), trackID, ttl)
 	writeJSON(w, http.StatusOK, map[string]any{
 		"url":        fmt.Sprintf("/stream/%s/%s?exp=%d&t=%s", rm.ID(), trackID, exp, token),
-		"expiresIn":  int64(s.cfg.TicketTTL.Seconds()),
+		"expiresIn":  int64(ttl / time.Second),
 		"serverTime": time.Now().UnixMilli(),
 	})
 }
@@ -742,49 +1038,93 @@ func (s *Server) handleLanding(w http.ResponseWriter, r *http.Request) {
 // --------------------------------------------------------- small utils -----
 
 func validRoomID(id string) bool {
-	if len(id) != 12 {
-		return false
-	}
-	for _, c := range id {
-		if !strings.ContainsRune("0123456789ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz", c) {
-			return false
-		}
-	}
-	return true
+	return ids.ValidID(id, 12)
 }
 
-func audioExtension(contentType, filename string) string {
+// uploadExtension derives the stored file extension from the upload headers.
+// An empty extension means the request does not look like audio: the
+// Content-Type is neither audio/* nor application/octet-stream and the file
+// name carries no known audio extension.
+func uploadExtension(r *http.Request) (contentType, ext string) {
+	contentType = strings.ToLower(strings.TrimSpace(r.Header.Get("Content-Type")))
+	if i := strings.IndexByte(contentType, ';'); i >= 0 {
+		contentType = strings.TrimSpace(contentType[:i])
+	}
+	filename := r.Header.Get("X-Soundlink-Filename")
+	switch {
+	case contentType == "application/octet-stream":
+		// Opaque binary bodies are accepted, but prefer the real name.
+		if e, ok := audioFileExtension(filename); ok {
+			return contentType, e
+		}
+		return contentType, "mp3"
+	case strings.HasPrefix(contentType, "audio/"):
+		if e, ok := audioContentTypeExtension(contentType); ok {
+			return contentType, e
+		}
+		if e, ok := audioFileExtension(filename); ok {
+			return contentType, e
+		}
+		return contentType, "mp3"
+	default:
+		if e, ok := audioFileExtension(filename); ok {
+			return contentType, e
+		}
+		return contentType, ""
+	}
+}
+
+// audioContentTypeExtension maps a Content-Type to a stored extension.
+func audioContentTypeExtension(contentType string) (string, bool) {
 	ct := strings.ToLower(contentType)
 	switch {
 	case strings.Contains(ct, "mpeg"), strings.Contains(ct, "mp3"):
-		return "mp3"
+		return "mp3", true
 	case strings.Contains(ct, "mp4"), strings.Contains(ct, "m4a"), strings.Contains(ct, "aac"):
-		return "m4a"
+		return "m4a", true
 	case strings.Contains(ct, "flac"):
-		return "flac"
+		return "flac", true
 	case strings.Contains(ct, "opus"):
-		return "opus"
+		return "opus", true
 	case strings.Contains(ct, "ogg"):
-		return "ogg"
-	case (strings.Contains(ct, "wav") || strings.Contains(ct, "wave")):
-		return "wav"
+		return "ogg", true
+	case strings.Contains(ct, "wav"), strings.Contains(ct, "wave"):
+		return "wav", true
 	}
-	if filename != "" {
-		if dot := strings.LastIndexByte(filename, '.'); dot >= 0 {
-			ext := strings.ToLower(filename[dot+1:])
-			switch ext {
-			case "mp3", "m4a", "aac", "flac", "wav", "aiff", "aif", "mp4", "caf", "opus", "ogg", "oga", "m4b":
-				return ext
-			}
-		}
-	}
-	return "mp3"
+	return "", false
 }
 
-func writeFileAtomic(path string, data []byte, perm os.FileMode) error {
-	tmp := path + ".tmp"
-	if err := os.WriteFile(tmp, data, perm); err != nil {
-		return err
+// audioFileExtension maps a file name to a stored audio extension.
+func audioFileExtension(filename string) (string, bool) {
+	if filename == "" {
+		return "", false
 	}
-	return os.Rename(tmp, path)
+	dot := strings.LastIndexByte(filename, '.')
+	if dot < 0 {
+		return "", false
+	}
+	switch ext := strings.ToLower(filename[dot+1:]); ext {
+	case "mp3", "m4a", "aac", "flac", "wav", "aiff", "aif", "mp4", "caf", "opus", "ogg", "oga", "m4b":
+		return ext, true
+	}
+	return "", false
+}
+
+// dirUsage sums the sizes of the files directly inside dir (the room's media
+// catalog).
+func dirUsage(dir string) int64 {
+	entries, err := os.ReadDir(dir)
+	if err != nil {
+		return 0
+	}
+	var total int64
+	for _, e := range entries {
+		if e.IsDir() {
+			continue
+		}
+		if info, err := e.Info(); err == nil {
+			total += info.Size()
+		}
+	}
+	return total
 }

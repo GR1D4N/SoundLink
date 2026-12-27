@@ -14,7 +14,7 @@ SoundLink/
 | Компонент | Стек | Документация |
 |---|---|---|
 | **MacOS/** | Swift 6, SwiftUI, AVFoundation | [MacOS/README.md](MacOS/README.md) |
-| **Server/** | Go 1.24+, gorilla/websocket, yt-dlp | [Server/README.md](Server/README.md) — контракт REST/WS и деплой |
+| **Server/** | Go 1.27+, gorilla/websocket, yt-dlp | [Server/README.md](Server/README.md) — контракт REST/WS и деплой |
 | **Windows/** | — | future |
 
 ## Быстрый старт
@@ -34,7 +34,8 @@ cd MacOS && Scripts/run.sh                  # сборка и запуск Sound
 
 ## Деплой сервера
 
-Одна команда (docker compose + Caddy с автоматическим HTTPS/Let's Encrypt):
+Одна команда (docker compose поднимает сервер и Caddy с автоматическим
+HTTPS/Let's Encrypt, занимает порты 80/443):
 
 ```bash
 cd Server/deploy && ./deploy.sh soundlink.example.com

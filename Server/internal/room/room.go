@@ -4,15 +4,16 @@
 package room
 
 import (
-	"crypto/rand"
 	"crypto/subtle"
 	"errors"
 	"fmt"
+	"log"
 	randv2 "math/rand/v2"
 	"strings"
 	"sync"
 	"time"
 
+	"soundlink/server/internal/ids"
 	"soundlink/server/internal/model"
 )
 
@@ -42,35 +43,22 @@ var (
 	ErrBadRequest   = errors.New("bad request")
 	ErrQueueEmpty   = errors.New("queue is empty")
 	ErrTrackUnknown = errors.New("unknown track")
+	// ErrRoomFull is returned when a room already holds the maximum number of
+	// tracks. It wraps ErrBadRequest so legacy error mapping keeps answering
+	// 400; the REST layer maps it to 413 before reaching this point.
+	ErrRoomFull = fmt.Errorf("%w: room track limit reached", ErrBadRequest)
 )
-
-const alphabet = "0123456789ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz"
-
-// randomToken returns n characters from a 62-symbol alphabet with CSPRNG entropy
-// (~5.95 bits/char). Room IDs stay public-ish (they appear in share URLs next to
-// the secret fragment), guest/host tokens are the actual capability.
-func randomToken(n int) string {
-	buf := make([]byte, n)
-	if _, err := rand.Read(buf); err != nil {
-		panic("crypto/rand unavailable: " + err.Error())
-	}
-	out := make([]byte, n)
-	for i, b := range buf {
-		out[i] = alphabet[int(b)%len(alphabet)]
-	}
-	return string(out)
-}
 
 func constantTimeEqual(a, b string) bool {
 	return subtle.ConstantTimeCompare([]byte(a), []byte(b)) == 1
 }
 
 // NewID creates the unguessable public room identifier.
-func NewID() string { return randomToken(12) }
+func NewID() string { return ids.New(12) }
 
 // NewGuestToken / NewHostToken mint the capability secrets.
-func NewGuestToken() string { return randomToken(24) }
-func NewHostToken() string  { return randomToken(32) }
+func NewGuestToken() string { return ids.New(24) }
+func NewHostToken() string  { return ids.New(32) }
 
 // ResolvedStream caches an upstream media URL (yt-dlp output or probe result).
 // Headers are sent verbatim to the CDN by the stream proxy; they are secrets
@@ -101,8 +89,9 @@ type Room struct {
 	// Volatile state (never persisted).
 	listeners map[*Listener]struct{}
 	resolved  map[string]*ResolvedStream
-	frozen    bool // transport clock paused (no listeners) — position does not drift
-	sleeping  bool // fully unloaded candidate (memory kept until eviction)
+	hls       map[string]struct{} // tracks resolved to HLS (yt-dlp live)
+	frozen    bool                // transport clock paused (no listeners) — position does not drift
+	sleeping  bool                // fully unloaded candidate (memory kept until eviction)
 
 	// Broadcast hooks wired by the hub (invoked with r.mu released).
 	onState func()
@@ -111,6 +100,8 @@ type Room struct {
 	lastActivity time.Time
 	streamTTL    time.Duration
 	dir          string // data dir for upload file paths
+	maxTracks    int    // hard cap on tracks (0 = unlimited)
+	limitLogged  bool   // the track-limit event was already logged
 }
 
 // Listener is an attached realtime client (WebSocket connection). The ID field
@@ -124,6 +115,9 @@ type Listener struct {
 type Options struct {
 	StreamTTL time.Duration
 	DataDir   string
+	// MaxTracks caps the number of tracks a room can hold; 0 means unlimited.
+	// AddTracks truncates anything beyond the cap.
+	MaxTracks int
 }
 
 // New creates a fresh room with minted tokens.
@@ -150,6 +144,7 @@ func New(name string, collaborative bool, opts Options) *Room {
 		streamTTL:    opts.StreamTTL,
 		dir:          opts.DataDir,
 		lastActivity: now,
+		maxTracks:    opts.MaxTracks,
 	}
 	return r
 }
@@ -196,6 +191,7 @@ func FromDoc(d *doc, opts Options) (*Room, error) {
 		lastActivity: time.Now(),
 		streamTTL:    opts.StreamTTL,
 		dir:          opts.DataDir,
+		maxTracks:    opts.MaxTracks,
 	}
 	return r, nil
 }
@@ -252,6 +248,10 @@ func (r *Room) snapshotLocked() model.Room {
 	pb := r.d.Room.Playback
 	pb.Position = r.effectivePositionLocked(time.Now())
 	pb.UpdatedAt = time.Now().UnixMilli()
+	// Deep copy: the snapshot must not share the shuffle permutation slice.
+	if len(pb.ShuffleOrder) > 0 {
+		pb.ShuffleOrder = append([]string{}, pb.ShuffleOrder...)
+	}
 	out.Playback = pb
 	return out
 }
@@ -263,6 +263,9 @@ func (r *Room) Doc() *doc {
 	cp := *r.d
 	cp.Room.Tracks = append([]model.Track{}, r.d.Room.Tracks...)
 	cp.Room.Queue = append([]string{}, r.d.Room.Queue...)
+	if len(r.d.Room.Playback.ShuffleOrder) > 0 {
+		cp.Room.Playback.ShuffleOrder = append([]string{}, r.d.Room.Playback.ShuffleOrder...)
+	}
 	cp.Uploads = map[string]string{}
 	for k, v := range r.d.Uploads {
 		cp.Uploads[k] = v
@@ -335,6 +338,26 @@ func (r *Room) DropResolved(trackID string) {
 	r.mu.Lock()
 	defer r.mu.Unlock()
 	delete(r.resolved, trackID)
+}
+
+// MarkHLS remembers that a track resolves to an HLS playlist. yt-dlp returns
+// m3u8 manifests for YouTube Live without marking the track Source as HLS, and
+// segment requests must know they belong to an HLS track.
+func (r *Room) MarkHLS(trackID string) {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	if r.hls == nil {
+		r.hls = map[string]struct{}{}
+	}
+	r.hls[trackID] = struct{}{}
+}
+
+// IsHLS reports whether the track was detected as HLS.
+func (r *Room) IsHLS(trackID string) bool {
+	r.mu.RLock()
+	defer r.mu.RUnlock()
+	_, ok := r.hls[trackID]
+	return ok
 }
 
 // ------------------------------------------------------------ transport ----
@@ -424,6 +447,23 @@ func (r *Room) Asleep(idleTTL time.Duration) (asleep bool, lastActive time.Time)
 	return r.sleeping || (len(r.listeners) == 0 && time.Since(r.lastActivity) >= idleTTL), r.lastActivity
 }
 
+// LastActivity returns the last observed activity timestamp (LRU key for
+// manager-side eviction).
+func (r *Room) LastActivity() time.Time {
+	r.mu.RLock()
+	defer r.mu.RUnlock()
+	return r.lastActivity
+}
+
+// EvictionCandidate reports whether the room may be dropped from memory: it
+// is asleep, unattended and has been idle for at least ttl. The activity check
+// closes the race with a Wake right before eviction.
+func (r *Room) EvictionCandidate(ttl time.Duration) bool {
+	r.mu.RLock()
+	defer r.mu.RUnlock()
+	return r.sleeping && len(r.listeners) == 0 && time.Since(r.lastActivity) >= ttl
+}
+
 // MarkSleepIfIdle puts the room to sleep when it has been unattended for
 // idleTTL: the transport clock is frozen (position snapshotted) and the
 // resolved-CDN cache is dropped. Returns true when the room just fell asleep.
@@ -456,10 +496,25 @@ func (r *Room) SetSleeping(v bool) {
 // ------------------------------------------------------- queue mutation ----
 
 // AddTracks appends tracks (deduplicated by canonical sourceURL) and returns
-// the ones actually added. Missing ids/dates are filled in.
-func (r *Room) AddTracks(tracks []model.Track, setQueue bool) []model.Track {
+// the ones actually added. Missing ids/dates are filled in; new tracks always
+// join the end of the queue. When the room is at
+// maxTracks the excess is silently dropped (the queue never grows past the cap);
+// the event is logged once per room.
+func (r *Room) AddTracks(tracks []model.Track) []model.Track {
 	var added []model.Track
+	var dropped int
+	logLimit := false
 	r.mu.Lock()
+	if r.maxTracks > 0 && len(r.d.Room.Tracks) >= r.maxTracks {
+		dropped = len(tracks)
+		logLimit = !r.limitLogged
+		r.limitLogged = true
+		r.mu.Unlock()
+		if logLimit {
+			log.Printf("room %s: track limit (%d) reached, %d incoming track(s) dropped", r.ID(), r.maxTracks, dropped)
+		}
+		return nil
+	}
 	seen := make(map[string]struct{}, len(r.d.Room.Tracks))
 	for _, t := range r.d.Room.Tracks {
 		seen[canonicalKey(t.SourceURL)] = struct{}{}
@@ -471,6 +526,10 @@ func (r *Room) AddTracks(tracks []model.Track, setQueue bool) []model.Track {
 			continue
 		}
 		if _, ok := seen[key]; ok {
+			continue
+		}
+		if r.maxTracks > 0 && len(r.d.Room.Tracks) >= r.maxTracks {
+			dropped++
 			continue
 		}
 		seen[key] = struct{}{}
@@ -485,17 +544,30 @@ func (r *Room) AddTracks(tracks []model.Track, setQueue bool) []model.Track {
 		r.d.Room.Queue = append(r.d.Room.Queue, t.ID)
 		added = append(added, t)
 	}
+	if dropped > 0 && !r.limitLogged {
+		r.limitLogged = true
+		logLimit = true
+	}
 	if len(added) > 0 {
 		r.touchLocked()
 		r.d.Revision++
 		r.d.QueueRev++
 		// Idle room + first tracks = start playing for everyone. Explicit
-		// pauses are respected (status paused keeps the playhead).
-		if r.d.Room.Playback.Status == model.StatusStopped && r.d.Room.Playback.TrackID == "" {
-			r.setTrackLocked(r.d.Room.Queue[0], model.StatusPlaying, 0)
+		// pauses are respected (status paused keeps the playhead). A stopped
+		// room whose current track vanished (end of queue) restarts from the
+		// first entry.
+		if r.d.Room.Playback.Status == model.StatusStopped {
+			if id := r.d.Room.Playback.TrackID; id == "" || r.queueIndexLocked(id) < 0 {
+				r.setTrackLocked(r.d.Room.Queue[0], model.StatusPlaying, 0)
+			}
 		}
 	}
 	r.mu.Unlock()
+	if logLimit {
+		log.Printf("room %s: track limit (%d) reached, %d track(s) dropped", r.ID(), r.maxTracks, dropped)
+	}
+	// Queue snapshot first, then the transport state: clients apply the new
+	// list before adopting the playhead that points into it.
 	if len(added) > 0 && r.onQueue != nil {
 		r.onQueue()
 	}
@@ -535,8 +607,20 @@ func (r *Room) RemoveTrack(id string) error {
 	}
 	r.d.Room.Tracks = tracks
 	r.d.Room.Queue = queue
+	// The shuffle permutation is derived state over the queue: drop the
+	// removed entry so the remaining shuffle keeps its relative order.
+	if order := r.d.Room.Playback.ShuffleOrder; len(order) > 0 {
+		kept := order[:0]
+		for _, q := range order {
+			if q != id {
+				kept = append(kept, q)
+			}
+		}
+		r.d.Room.Playback.ShuffleOrder = kept
+	}
 	delete(r.d.Uploads, id)
 	delete(r.resolved, id)
+	delete(r.hls, id)
 	r.touchLocked()
 	r.d.Revision++
 	r.d.QueueRev++
@@ -556,7 +640,6 @@ func (r *Room) RemoveTrack(id string) error {
 // ReorderQueue replaces the queue with the provided track id order.
 func (r *Room) ReorderQueue(ids []string) error {
 	r.mu.Lock()
-	defer r.mu.Unlock()
 	known := map[string]struct{}{}
 	for _, t := range r.d.Room.Tracks {
 		known[t.ID] = struct{}{}
@@ -565,6 +648,7 @@ func (r *Room) ReorderQueue(ids []string) error {
 	var out []string
 	for _, id := range ids {
 		if _, ok := known[id]; !ok {
+			r.mu.Unlock()
 			return ErrTrackUnknown
 		}
 		if _, dup := seen[id]; dup {
@@ -574,54 +658,127 @@ func (r *Room) ReorderQueue(ids []string) error {
 		out = append(out, id)
 	}
 	if len(out) != len(known) {
+		r.mu.Unlock()
 		return fmt.Errorf("%w: queue must contain every track exactly once", ErrBadRequest)
 	}
 	r.d.Room.Queue = out
+	// A manual reorder defines the new visible playback order; an old shuffle
+	// permutation would contradict it.
+	r.d.Room.Playback.ShuffleOrder = nil
 	r.touchLocked()
 	r.d.Revision++
 	r.d.QueueRev++
+	r.mu.Unlock()
 	if r.onQueue != nil {
-		go r.onQueue()
+		r.onQueue()
 	}
 	return nil
 }
 
-// Shuffle starts playback from a random queue entry without reordering the
-// shared queue (shuffle-and-play). Every listener keeps seeing the same list
-// and the following tracks simply continue in that visible order. `trackID`
-// lets a client start from its optimistic pick; an empty or unknown id falls
-// back to a random entry (never the current one when an alternative exists).
+// Shuffle starts shuffle-and-play: a random permutation of the queue becomes
+// the playback sequence without reordering the visible queue. Every listener
+// keeps seeing the same list; Next/Previous/end-of-track follow the shuffled
+// sequence until an explicit track is played again. `trackID` lets a client
+// start from its optimistic pick (which is moved to the front); an empty or
+// unknown id falls back to a random entry (never the current one when an
+// alternative exists).
 func (r *Room) Shuffle(trackID string) error {
 	r.mu.Lock()
 	if len(r.d.Room.Queue) == 0 {
 		r.mu.Unlock()
 		return ErrQueueEmpty
 	}
+	order := append([]string{}, r.d.Room.Queue...)
+	randv2.Shuffle(len(order), func(i, j int) { order[i], order[j] = order[j], order[i] })
+	// Explicit pick first, then the randomized rest.
 	idx := -1
 	if pick := strings.ToLower(strings.TrimSpace(trackID)); pick != "" {
-		idx = r.queueIndexLocked(pick)
-	}
-	if idx < 0 {
-		n := len(r.d.Room.Queue)
-		current := r.d.Room.Playback.TrackID
-		idx = 0
-		if n > 1 {
-			// Prefer a different entry than the current one so the control
-			// never looks like a no-op.
-			for {
-				idx = randv2.IntN(n)
-				if r.d.Room.Queue[idx] != current {
-					break
-				}
+		for i, id := range order {
+			if id == pick {
+				idx = i
+				break
 			}
 		}
 	}
-	r.setTrackLocked(r.d.Room.Queue[idx], model.StatusPlaying, 0)
+	if idx < 0 {
+		// Avoid starting on the current entry: the control must feel like it
+		// did something whenever another track exists.
+		if current := r.d.Room.Playback.TrackID; order[0] == current && len(order) > 1 {
+			order[0], order[1] = order[1], order[0]
+		}
+	} else if idx != 0 {
+		order[0], order[idx] = order[idx], order[0]
+	}
+	r.d.Room.Playback.ShuffleOrder = order
+	r.setTrackLocked(order[0], model.StatusPlaying, 0)
 	r.mu.Unlock()
 	if r.onState != nil {
 		r.onState()
 	}
 	return nil
+}
+
+// sequenceLocked returns the active playback order: the visible queue, or the
+// shuffle permutation while one is active. Entries that left the queue are
+// skipped; tracks added after the shuffle started join the end of the sequence.
+func (r *Room) sequenceLocked() []string {
+	order := r.d.Room.Playback.ShuffleOrder
+	if len(order) == 0 {
+		return r.d.Room.Queue
+	}
+	inQueue := make(map[string]struct{}, len(r.d.Room.Queue))
+	for _, id := range r.d.Room.Queue {
+		inQueue[id] = struct{}{}
+	}
+	seen := make(map[string]struct{}, len(order))
+	seq := make([]string, 0, len(r.d.Room.Queue))
+	for _, id := range order {
+		if _, ok := inQueue[id]; !ok {
+			continue
+		}
+		if _, dup := seen[id]; dup {
+			continue
+		}
+		seen[id] = struct{}{}
+		seq = append(seq, id)
+	}
+	for _, id := range r.d.Room.Queue {
+		if _, ok := seen[id]; ok {
+			continue
+		}
+		seen[id] = struct{}{}
+		seq = append(seq, id)
+	}
+	return seq
+}
+
+// sequenceIndexLocked is queueIndexLocked for the active playback sequence.
+func (r *Room) sequenceIndexLocked(id string) int {
+	for i, q := range r.sequenceLocked() {
+		if q == id {
+			return i
+		}
+	}
+	return -1
+}
+
+// UpcomingTrackID returns the next track in the active playback sequence
+// (shuffle-aware), or "" at the end of the queue. Used to prewarm the next
+// stream while the current one plays.
+func (r *Room) UpcomingTrackID() string {
+	r.mu.RLock()
+	defer r.mu.RUnlock()
+	seq := r.sequenceLocked()
+	for i, id := range seq {
+		if id != r.d.Room.Playback.TrackID {
+			continue
+		}
+		if i+1 < len(seq) {
+			return seq[i+1]
+		}
+		return ""
+	}
+	return ""
 }
 
 // ---------------------------------------------------------------- control ---
@@ -630,7 +787,7 @@ func (r *Room) Shuffle(trackID string) error {
 // when id is empty. position overrides the stored playhead when >= 0.
 func (r *Room) Play(id string, position float64) error {
 	r.mu.Lock()
-	defer r.mu.Unlock()
+	explicit := strings.TrimSpace(id) != ""
 	id = strings.ToLower(id)
 	if id == "" {
 		id = r.d.Room.Playback.TrackID
@@ -640,10 +797,17 @@ func (r *Room) Play(id string, position float64) error {
 	}
 	t, ok := r.trackLocked(id)
 	if !ok {
-		if len(r.d.Room.Queue) == 0 {
+		empty := len(r.d.Room.Queue) == 0
+		r.mu.Unlock()
+		if empty {
 			return ErrQueueEmpty
 		}
 		return ErrTrackUnknown
+	}
+	// Clicking a row plays that track and continues in the visible list order,
+	// matching the local player: an active shuffle permutation is dropped.
+	if explicit {
+		r.d.Room.Playback.ShuffleOrder = nil
 	}
 	pb := r.d.Room.Playback
 	if pb.TrackID != t.ID {
@@ -652,8 +816,9 @@ func (r *Room) Play(id string, position float64) error {
 		position = r.effectivePositionLocked(time.Now())
 	}
 	r.setTrackLocked(t.ID, model.StatusPlaying, clampPos(position, t.Duration))
+	r.mu.Unlock()
 	if r.onState != nil {
-		go r.onState()
+		r.onState()
 	}
 	return nil
 }
@@ -661,30 +826,32 @@ func (r *Room) Play(id string, position float64) error {
 // Pause freezes the transport at the live position.
 func (r *Room) Pause() {
 	r.mu.Lock()
-	defer r.mu.Unlock()
 	pb := &r.d.Room.Playback
 	if pb.Status != model.StatusPlaying {
+		r.mu.Unlock()
 		return
 	}
 	r.commitPositionLocked(time.Now())
 	pb.Status = model.StatusPaused
 	r.touchLocked()
 	r.d.Revision++
+	r.mu.Unlock()
 	if r.onState != nil {
-		go r.onState()
+		r.onState()
 	}
 }
 
 // Resume continues playback from the paused position (or restarts a stopped room).
 func (r *Room) Resume() error {
 	r.mu.Lock()
-	defer r.mu.Unlock()
 	pb := &r.d.Room.Playback
 	if pb.Status == model.StatusPlaying {
+		r.mu.Unlock()
 		return nil
 	}
 	if pb.TrackID == "" {
 		if len(r.d.Room.Queue) == 0 {
+			r.mu.Unlock()
 			return ErrQueueEmpty
 		}
 		pb.TrackID = r.d.Room.Queue[0]
@@ -698,8 +865,9 @@ func (r *Room) Resume() error {
 	}
 	r.touchLocked()
 	r.d.Revision++
+	r.mu.Unlock()
 	if r.onState != nil {
-		go r.onState()
+		r.onState()
 	}
 	return nil
 }
@@ -707,9 +875,9 @@ func (r *Room) Resume() error {
 // Seek moves the playhead.
 func (r *Room) Seek(position float64) error {
 	r.mu.Lock()
-	defer r.mu.Unlock()
 	pb := &r.d.Room.Playback
 	if pb.TrackID == "" {
+		r.mu.Unlock()
 		return ErrTrackUnknown
 	}
 	t, _ := r.trackLocked(pb.TrackID)
@@ -724,22 +892,26 @@ func (r *Room) Seek(position float64) error {
 	pb.UpdatedAt = time.Now().UnixMilli()
 	r.touchLocked()
 	r.d.Revision++
+	r.mu.Unlock()
 	if r.onState != nil {
-		go r.onState()
+		r.onState()
 	}
 	return nil
 }
 
-// Next advances one track (wrapping to start at the end only when repeating).
+// Next advances one track. At the end of the queue a manual skip wraps to the
+// first entry and keeps playing (the client expects this); the end-of-track
+// tick stops instead. See advanceLocked.
 func (r *Room) Next() error {
 	r.mu.Lock()
-	defer r.mu.Unlock()
 	if len(r.d.Room.Queue) == 0 {
+		r.mu.Unlock()
 		return ErrQueueEmpty
 	}
 	r.advanceLocked(false)
+	r.mu.Unlock()
 	if r.onState != nil {
-		go r.onState()
+		r.onState()
 	}
 	return nil
 }
@@ -747,8 +919,8 @@ func (r *Room) Next() error {
 // Previous restarts the current track when past 3 s, else steps back.
 func (r *Room) Previous() error {
 	r.mu.Lock()
-	defer r.mu.Unlock()
 	if len(r.d.Room.Queue) == 0 {
+		r.mu.Unlock()
 		return ErrQueueEmpty
 	}
 	if r.effectivePositionLocked(time.Now()) > 3 {
@@ -757,14 +929,15 @@ func (r *Room) Previous() error {
 		r.d.Room.Playback.UpdatedAt = time.Now().UnixMilli()
 		r.touchLocked()
 		r.d.Revision++
+		r.mu.Unlock()
 		if r.onState != nil {
-			go r.onState()
+			r.onState()
 		}
 		return nil
 	}
-	idx := r.queueIndexLocked(r.d.Room.Playback.TrackID)
+	idx := r.sequenceIndexLocked(r.d.Room.Playback.TrackID)
 	if idx > 0 {
-		id := r.d.Room.Queue[idx-1]
+		id := r.sequenceLocked()[idx-1]
 		t, _ := r.trackLocked(id)
 		r.setTrackLocked(t.ID, model.StatusPlaying, 0)
 	} else {
@@ -773,13 +946,15 @@ func (r *Room) Previous() error {
 		r.d.Room.Playback.UpdatedAt = time.Now().UnixMilli()
 		r.touchLocked()
 		r.d.Revision++
+		r.mu.Unlock()
 		if r.onState != nil {
-			go r.onState()
+			r.onState()
 		}
 		return nil
 	}
+	r.mu.Unlock()
 	if r.onState != nil {
-		go r.onState()
+		r.onState()
 	}
 	return nil
 }
@@ -787,27 +962,28 @@ func (r *Room) Previous() error {
 // SetRepeat toggles repeat-one.
 func (r *Room) SetRepeat(enabled bool) {
 	r.mu.Lock()
-	defer r.mu.Unlock()
 	if r.d.Room.Playback.Repeat == enabled {
+		r.mu.Unlock()
 		return
 	}
 	r.d.Room.Playback.Repeat = enabled
 	r.touchLocked()
 	r.d.Revision++
+	r.mu.Unlock()
 	if r.onState != nil {
-		go r.onState()
+		r.onState()
 	}
 }
 
-// Stop halts playback and clears the track.
+// Stop halts playback and clears the current track reference.
 func (r *Room) Stop() {
 	r.mu.Lock()
-	defer r.mu.Unlock()
 	r.d.Room.Playback = model.Playback{Status: model.StatusStopped, UpdatedAt: time.Now().UnixMilli(), Repeat: r.d.Room.Playback.Repeat}
 	r.touchLocked()
 	r.d.Revision++
+	r.mu.Unlock()
 	if r.onState != nil {
-		go r.onState()
+		r.onState()
 	}
 }
 
@@ -837,12 +1013,23 @@ func (r *Room) setTrackLocked(trackID, status string, position float64) {
 	r.d.Revision++
 }
 
-// advanceLocked moves to the next queue entry: repeat loops, the end of the
-// queue stops. Used by Next and by the end-of-track tick.
+// advanceLocked moves to the next queue entry. A manual skip (fromEnd=false)
+// wraps to the first track at the end of the queue and keeps playing; the
+// end-of-track tick (fromEnd=true) stops instead and clears the dangling track
+// reference.
 func (r *Room) advanceLocked(fromEnd bool) {
 	pb := &r.d.Room.Playback
-	idx := r.queueIndexLocked(pb.TrackID)
-	if pb.Repeat && fromEnd {
+	seq := r.sequenceLocked()
+	idx := -1
+	for i, id := range seq {
+		if id == pb.TrackID {
+			idx = i
+			break
+		}
+	}
+	// Repeat only loops a track that is still in the playing sequence: a
+	// removed current track (idx < 0) must fall through to the empty-queue stop.
+	if pb.Repeat && fromEnd && idx >= 0 {
 		pb.Position = 0
 		pb.UpdatedAt = time.Now().UnixMilli()
 		pb.Status = model.StatusPlaying
@@ -850,20 +1037,20 @@ func (r *Room) advanceLocked(fromEnd bool) {
 		r.d.Revision++
 		return
 	}
-	if idx+1 >= len(r.d.Room.Queue) {
-		if !fromEnd {
-			idx = 0
-			id := r.d.Room.Queue[idx]
-			r.setTrackLocked(id, model.StatusPlaying, 0)
+	if len(seq) == 0 || idx+1 >= len(seq) {
+		if !fromEnd && len(seq) > 0 {
+			r.setTrackLocked(seq[0], model.StatusPlaying, 0)
 			return
 		}
 		r.commitPositionLocked(time.Now())
 		pb.Status = model.StatusStopped
+		pb.TrackID = ""
+		pb.ShuffleOrder = nil
 		r.touchLocked()
 		r.d.Revision++
 		return
 	}
-	id := r.d.Room.Queue[idx+1]
+	id := seq[idx+1]
 	r.setTrackLocked(id, model.StatusPlaying, 0)
 }
 
@@ -912,7 +1099,6 @@ func (r *Room) Tick(now time.Time) {
 // ApplyMeta updates title/artist of a track (room-wide metadata edit).
 func (r *Room) ApplyMeta(trackID, title, artist string) bool {
 	r.mu.Lock()
-	defer r.mu.Unlock()
 	for i := range r.d.Room.Tracks {
 		if r.d.Room.Tracks[i].ID == trackID {
 			if title != "" {
@@ -923,12 +1109,14 @@ func (r *Room) ApplyMeta(trackID, title, artist string) bool {
 			}
 			r.touchLocked()
 			r.d.Revision++
+			r.mu.Unlock()
 			if r.onQueue != nil {
-				go r.onQueue()
+				r.onQueue()
 			}
 			return true
 		}
 	}
+	r.mu.Unlock()
 	return false
 }
 
@@ -956,12 +1144,15 @@ func (r *Room) Collaborative() bool {
 // SetCollaborative flips the shared-control switch (host only).
 func (r *Room) SetCollaborative(v bool) {
 	r.mu.Lock()
-	defer r.mu.Unlock()
+	changed := r.d.Room.Collaborative != v
 	r.d.Room.Collaborative = v
-	r.touchLocked()
-	r.d.Revision++
-	if r.onState != nil {
-		go r.onState()
+	if changed {
+		r.touchLocked()
+		r.d.Revision++
+	}
+	r.mu.Unlock()
+	if changed && r.onState != nil {
+		r.onState()
 	}
 }
 

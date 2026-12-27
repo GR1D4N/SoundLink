@@ -1,17 +1,15 @@
 package stream
 
 import (
-	"crypto/hmac"
-	"crypto/sha256"
-	"encoding/hex"
 	"encoding/json"
 	"errors"
 	"log"
 	"os"
 	"path/filepath"
-	"strings"
 	"sync"
 	"time"
+
+	"soundlink/server/internal/ticket"
 )
 
 // Options configures the Manager.
@@ -28,6 +26,7 @@ type Manager struct {
 	mu      sync.RWMutex
 	streams map[string]*Stream
 	opts    Options
+	signer  *ticket.Signer
 	saveMu  sync.Mutex
 	deleted map[string]struct{}
 }
@@ -36,6 +35,7 @@ func NewManager(opts Options) *Manager {
 	return &Manager{
 		streams: map[string]*Stream{},
 		opts:    opts,
+		signer:  ticket.New(opts.Secret),
 		deleted: map[string]struct{}{},
 	}
 }
@@ -143,34 +143,16 @@ func (m *Manager) save(st *Stream) error {
 
 // ---------------------------------------------------------------- tickets ---
 
-// ticketSign computes HMAC(secret, "stream-live"|id|exp).
-func (m *Manager) ticketSign(id string, exp int64) []byte {
-	mac := hmac.New(sha256.New, m.opts.Secret)
-	mac.Write([]byte("stream-live\x00"))
-	mac.Write([]byte(id))
-	mac.Write([]byte{0})
-	var buf [8]byte
-	for i := 0; i < 8; i++ {
-		buf[i] = byte(exp >> (8 * (7 - i)))
-	}
-	mac.Write(buf[:])
-	return mac.Sum(nil)
-}
-
 // TicketFor mints an anonymous, short-lived listen grant for /stream/{id}/live
-// (AVPlayer cannot attach Authorization headers).
+// (AVPlayer cannot attach Authorization headers). The domain tag keeps live
+// grants from colliding with room tickets signed by the same secret.
 func (m *Manager) TicketFor(id string) (token string, exp int64) {
-	exp = time.Now().Add(m.opts.TicketTTL).Unix()
-	return hex.EncodeToString(m.ticketSign(id, exp))[:32], exp
+	return m.signer.Sign(m.opts.TicketTTL, "stream-live", id)
 }
 
 // VerifyTicket validates a listen grant in constant time.
 func (m *Manager) VerifyTicket(id, token string, exp int64) bool {
-	if exp < time.Now().Unix() {
-		return false
-	}
-	want := hex.EncodeToString(m.ticketSign(id, exp)[:16])
-	return hmac.Equal([]byte(want), []byte(strings.ToLower(token)))
+	return m.signer.Verify(token, exp, "stream-live", id)
 }
 
 // IDs returns the known stream ids (debug/tests).

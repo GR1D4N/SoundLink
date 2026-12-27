@@ -31,7 +31,8 @@ struct RoomView: View {
                 ScrollView {
                     LazyVStack(spacing: 2) {
                         Color.clear.frame(height: 0).id("room-top")
-                        ForEach(Array(tracks.enumerated()), id: \.element.id) { index, track in
+                        ForEach(tracks.indices, id: \.self) { index in
+                            let track = tracks[index]
                             RoomTrackRow(
                                 track: track,
                                 index: index,
@@ -174,7 +175,6 @@ struct RoomView: View {
 
     private func metaLine(tracks: [Track]) -> String {
         var parts: [String] = [TimeFormat.tracksMeta(count: tracks.count, duration: tracks.compactMap(\.duration).reduce(0, +))]
-        parts.append(rooms.isHost ? "вы — хост" : (rooms.canControl ? "общий доступ" : "только прослушивание"))
         if rooms.listeners > 0 { parts.append("слушают: \(rooms.listeners)") }
         return parts.joined(separator: " · ")
     }
@@ -307,12 +307,6 @@ struct RoomTrackRow: View {
                         .overlay(Capsule().strokeBorder(Color.white.opacity(0.13), lineWidth: 0.6))
                 }
 
-                if isCurrent, isPlaying {
-                    Image(systemName: "speaker.wave.2.fill")
-                        .font(.system(size: 11, weight: .semibold))
-                        .foregroundStyle(Theme.accent)
-                }
-
                 if let seconds = track.duration {
                     Text(TimeFormat.clock(seconds))
                         .font(.system(size: 11.5, weight: .medium))
@@ -371,11 +365,15 @@ struct RoomTrackRow: View {
                     Image(systemName: "checkmark")
                         .font(.system(size: 12, weight: .semibold))
                         .foregroundStyle(Theme.accent)
+                } else if isCurrent {
+                    Image(systemName: isPlaying ? "speaker.wave.2.fill" : "speaker.fill")
+                        .font(.system(size: 11, weight: .semibold))
+                        .foregroundStyle(Theme.accent)
                 } else {
                     Text("\(index + 1)")
                         .font(.system(size: 12, weight: .medium))
                         .monospacedDigit()
-                        .foregroundStyle(isCurrent ? Theme.accent : Theme.textTertiary)
+                        .foregroundStyle(Theme.textTertiary)
                 }
             }
             .frame(width: 28, height: 34)

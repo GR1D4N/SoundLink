@@ -14,6 +14,7 @@ import (
 
 	"soundlink/server/internal/extract"
 	"soundlink/server/internal/model"
+	"soundlink/server/internal/netguard"
 	"soundlink/server/internal/room"
 )
 
@@ -86,6 +87,11 @@ func (h *Hub) serve(rm *room.Room, role room.Role, conn *websocket.Conn) {
 	h.register(c)
 	defer h.unregister(c)
 
+	// Register with the room *before* taking the snapshot: the welcome then
+	// already counts this listener, and a mutation racing with the handshake is
+	// either visible in the snapshot or delivered as a regular broadcast. The
+	// old order (welcome first) silently lost mutations in that window.
+	rm.AddListener(c.listener)
 	// welcome carries the full snapshot so joining needs no extra REST round-trip.
 	c.writeJSON(map[string]any{
 		"type":       "welcome",
@@ -95,7 +101,6 @@ func (h *Hub) serve(rm *room.Room, role room.Role, conn *websocket.Conn) {
 		"serverTime": time.Now().UnixMilli(),
 		"ticketTTL":  int64(h.srv.cfg.TicketTTL.Seconds()),
 	})
-	rm.AddListener(c.listener)
 	h.broadcastPresence(rm.ID())
 
 	go c.writePump()
@@ -147,6 +152,10 @@ func (h *Hub) closeRoom(roomID string) {
 
 // broadcastState is the room.Manager.OnState hook: push a `state` message.
 func (h *Hub) broadcastState(rm *room.Room) {
+	// Playback just moved: warm the current and next streams while the
+	// clients are still reading the state, so their first byte request hits a
+	// ready source instead of starting yt-dlp.
+	h.srv.prewarmPlayback(rm)
 	msg := h.srv.statePayload(rm)
 	msg["type"] = "state"
 	h.push(rm.ID(), msg)
@@ -175,14 +184,30 @@ func (h *Hub) push(roomID string, msg map[string]any) {
 	if err != nil {
 		return
 	}
+	// Collect overflowing clients under the hub lock, but close them only after
+	// unlocking: close() takes the room lock briefly and must never run while
+	// hub.mu is held.
+	var slow []*client
 	h.mu.Lock()
-	defer h.mu.Unlock()
 	for c := range h.clients[roomID] {
 		select {
 		case c.send <- data:
 		default:
-			// Slow client: drop the message rather than blocking the room.
+			slow = append(slow, c)
 		}
+	}
+	h.mu.Unlock()
+	for _, c := range slow {
+		c.closeSlow()
+	}
+}
+
+// closeSlow disconnects a client whose outbound buffer overflowed. Dropping a
+// message would leave that client permanently out of sync, so it is dropped
+// instead: the client reconnects with backoff and receives a full snapshot.
+func (c *client) closeSlow() {
+	if c.close() {
+		log.Printf("ws room %s: disconnecting slow client (send buffer full)", c.room.ID())
 	}
 }
 
@@ -311,6 +336,7 @@ func (c *client) execute(name string, args cmdArgs) error {
 			return errRateLimited
 		}
 		allowLocal := c.hub.srv.localFilesAllowed(c.role)
+		allowPrivate := c.hub.srv.cfg.AllowPrivateSources
 		if extract.IsLocalSource(args.URL) {
 			if !allowLocal {
 				if c.hub.srv.cfg.AllowLocalFiles {
@@ -321,8 +347,17 @@ func (c *client) execute(name string, args cmdArgs) error {
 			if err := validateLocalSource(args.URL); err != nil {
 				return err
 			}
-		} else if _, err := extract.NormalizeURL(args.URL); err != nil {
-			return err
+		} else {
+			normalized, err := extract.NormalizeURL(args.URL)
+			if err != nil {
+				return err
+			}
+			// Same pre-flight SSRF check as the REST route: without it the
+			// background extractor (yt-dlp) would be the first component to
+			// touch a user-supplied private address.
+			if err := netguard.ValidateSourceURL(normalized.String(), allowPrivate); err != nil {
+				return fmt.Errorf("%w: %v", room.ErrBadRequest, err)
+			}
 		}
 		// Extraction runs in the background; progress arrives as queue
 		// broadcasts (and failures as room error messages).
@@ -332,7 +367,7 @@ func (c *client) execute(name string, args cmdArgs) error {
 		if len(args.Tracks) == 0 {
 			return fmt.Errorf("%w: tracks required", room.ErrBadRequest)
 		}
-		tracks, err := prepareTracks(args.Tracks, c.hub.srv.localFilesAllowed(c.role), c.hub.srv.cfg.AllowLocalFiles)
+		tracks, err := c.hub.srv.prepareTracks(args.Tracks, c.hub.srv.localFilesAllowed(c.role))
 		if err != nil {
 			return err
 		}
@@ -340,7 +375,7 @@ func (c *client) execute(name string, args cmdArgs) error {
 			tracks[i].ID = room.NewTrackID()
 			tracks[i].StreamURL = nil
 		}
-		rm.AddTracks(tracks, true)
+		rm.AddTracks(tracks)
 		return nil
 	case "removeTrack":
 		return rm.RemoveTrack(args.TrackID)
@@ -388,12 +423,17 @@ func (c *client) writeJSON(v any) {
 	select {
 	case c.send <- data:
 	default:
+		// The queue is full: the client cannot keep up, so drop the connection
+		// (it will reconnect and resync) rather than silently losing messages.
+		c.closeSlow()
 	}
 }
 
-func (c *client) close() {
-	if c.closed.CompareAndSwap(false, true) {
-		close(c.quit)
-		c.conn.Close()
+func (c *client) close() bool {
+	if !c.closed.CompareAndSwap(false, true) {
+		return false
 	}
+	close(c.quit)
+	c.conn.Close()
+	return true
 }

@@ -13,6 +13,8 @@ import (
 	"testing"
 	"time"
 
+	"github.com/gorilla/websocket"
+
 	"soundlink/server/internal/config"
 	"soundlink/server/internal/extract"
 	"soundlink/server/internal/model"
@@ -32,6 +34,12 @@ func newTestEnv(t *testing.T) *testEnv {
 }
 
 func newTestEnvWithLocalFiles(t *testing.T, allowLocal bool) *testEnv {
+	return newTestEnvWithConfig(t, func(cfg *config.Config) {
+		cfg.AllowLocalFiles = allowLocal
+	})
+}
+
+func newTestEnvWithConfig(t *testing.T, tune func(*config.Config)) *testEnv {
 	t.Helper()
 	audio := make([]byte, 100_000)
 	for i := range audio {
@@ -58,20 +66,28 @@ func newTestEnvWithLocalFiles(t *testing.T, allowLocal bool) *testEnv {
 		DataDir: dataDir, Secret: secret,
 		IdleTTL: time.Hour, TicketTTL: 5 * time.Minute, StreamTTL: time.Minute,
 		TLSMode: config.TLSOff, CORSOrigin: "*", MaxUploadMB: 5, MaxPlaylist: 50,
-		AllowLocalFiles: allowLocal,
+		MaxTracks: 1000, AllowLocalFiles: true,
+		// The test upstream is httptest (127.0.0.1); the SSRF guard would
+		// otherwise reject it. Tests that check the guard opt out explicitly.
+		AllowPrivateSources: true,
+	}
+	if tune != nil {
+		tune(cfg)
 	}
 	mgr := room.NewManager(room.ManagerOptions{
 		DataDir: dataDir, IdleTTL: cfg.IdleTTL, StreamTTL: cfg.StreamTTL,
 		Secret: secret, TicketTTL: cfg.TicketTTL,
+		MaxTracks: cfg.MaxTracks, MaxRooms: cfg.MaxRooms,
+		// Tests are deterministic: every mutation hits the disk before the
+		// handler returns (no debounce timer outliving the test).
+		SaveDebounce: -1,
 	})
 	ex := extract.New("", cfg.MaxPlaylist) // no yt-dlp in tests
 	srv := httptest.NewServer(New(cfg, mgr, ex).Handler())
 	t.Cleanup(func() {
 		srv.Close()
 		up.Close()
-		// Room mutation hooks may flush a last save concurrently; give them a
-		// moment before removing the data dir.
-		time.Sleep(50 * time.Millisecond)
+		mgr.Stop()
 		os.RemoveAll(dataDir)
 	})
 	return &testEnv{t: t, srv: srv, mgr: mgr, upstream: up, audio: audio}
@@ -136,9 +152,20 @@ func TestInfoAndHealth(t *testing.T) {
 	if resp.StatusCode != 200 || body["ok"] != true {
 		t.Fatalf("health: %d %+v", resp.StatusCode, body)
 	}
+	checks, _ := body["checks"].(map[string]any)
+	if checks["dataDir"] != true {
+		t.Fatalf("health checks missing dataDir: %+v", body)
+	}
+	if _, ok := checks["ytDlp"].(bool); !ok {
+		t.Fatalf("health checks missing ytDlp: %+v", body)
+	}
 	resp, body = e.do("GET", "/api/v1/info", "", nil)
 	if resp.StatusCode != 200 || body["product"] != "soundlink-server" {
 		t.Fatalf("info: %+v", body)
+	}
+	limits, _ := body["limits"].(map[string]any)
+	if limits["maxUploadMB"] != float64(5) || limits["maxTracks"] != float64(1000) {
+		t.Fatalf("info limits: %+v", body)
 	}
 }
 
@@ -588,5 +615,286 @@ func TestLocalFilesDisabledByDefaultFlag(t *testing.T) {
 	id, host, _, _ := e.createRoom("NoLocal", true)
 	if resp, _ := e.do("POST", "/api/v1/rooms/"+id+"/tracks/addURL", host, map[string]any{"url": song}); resp.StatusCode != http.StatusForbidden {
 		t.Fatalf("local path with SL_ALLOW_LOCAL_FILES off: %d", resp.StatusCode)
+	}
+}
+
+// The upstream httptest server listens on 127.0.0.1: with the SSRF guard on
+// (the production default) user-supplied sources must be rejected early.
+func TestPrivateSourcesRejectedWhenGuardEnabled(t *testing.T) {
+	e := newTestEnvWithConfig(t, func(cfg *config.Config) {
+		cfg.AllowPrivateSources = false
+	})
+	id, host, _, _ := e.createRoom("SSRF", true)
+
+	resp, body := e.do("POST", "/api/v1/rooms/"+id+"/tracks/add", host, map[string]any{
+		"tracks": []model.Track{{Title: "Local target", SourceURL: e.upstream.URL + "/a.mp3", IsDirect: true}},
+	})
+	if resp.StatusCode != http.StatusBadRequest {
+		t.Fatalf("private tracks/add: %d %+v", resp.StatusCode, body)
+	}
+	resp, body = e.do("POST", "/api/v1/rooms/"+id+"/tracks/addURL", host, map[string]any{
+		"url": e.upstream.URL + "/a.mp3",
+	})
+	if resp.StatusCode != http.StatusBadRequest {
+		t.Fatalf("private addURL: %d %+v", resp.StatusCode, body)
+	}
+	// A public-looking host is still accepted (extraction runs in background).
+	resp, body = e.do("POST", "/api/v1/rooms/"+id+"/tracks/add", host, map[string]any{
+		"tracks": []model.Track{{Title: "OK", SourceURL: "https://example.com/a.mp3", IsDirect: true}},
+	})
+	if resp.StatusCode != http.StatusOK {
+		t.Fatalf("public tracks/add: %d %+v", resp.StatusCode, body)
+	}
+}
+
+func TestUploadRejectsNonAudio(t *testing.T) {
+	e := newTestEnv(t)
+	id, host, _, _ := e.createRoom("Upload415", false)
+
+	req, _ := http.NewRequest("POST", e.srv.URL+"/api/v1/rooms/"+id+"/upload", strings.NewReader("just some text"))
+	req.Header.Set("Content-Type", "text/plain")
+	req.Header.Set("X-Soundlink-Filename", "notes.txt")
+	req.Header.Set("Authorization", "Bearer "+host)
+	resp, err := http.DefaultClient.Do(req)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var body map[string]any
+	_ = json.NewDecoder(resp.Body).Decode(&body)
+	resp.Body.Close()
+	if resp.StatusCode != http.StatusUnsupportedMediaType || body["error"] != "unsupported_media" {
+		t.Fatalf("non-audio upload: %d %+v", resp.StatusCode, body)
+	}
+
+	// An opaque binary body with a real audio file name is accepted.
+	payload := bytes.Repeat([]byte("ID3audio"), 128)
+	req2, _ := http.NewRequest("POST", e.srv.URL+"/api/v1/rooms/"+id+"/upload", bytes.NewReader(payload))
+	req2.Header.Set("Content-Type", "application/octet-stream")
+	req2.Header.Set("X-Soundlink-Filename", "song.mp3")
+	req2.Header.Set("Authorization", "Bearer "+host)
+	resp2, err := http.DefaultClient.Do(req2)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var body2 map[string]any
+	_ = json.NewDecoder(resp2.Body).Decode(&body2)
+	resp2.Body.Close()
+	if resp2.StatusCode != http.StatusCreated {
+		t.Fatalf("octet-stream audio upload: %d %+v", resp2.StatusCode, body2)
+	}
+}
+
+func TestUploadRoomQuota(t *testing.T) {
+	e := newTestEnvWithConfig(t, func(cfg *config.Config) {
+		cfg.MaxRoomMediaMB = 1
+	})
+	id, host, _, _ := e.createRoom("Quota", false)
+
+	payload := bytes.Repeat([]byte("Q"), 1_500_000)
+	req, _ := http.NewRequest("POST", e.srv.URL+"/api/v1/rooms/"+id+"/upload", bytes.NewReader(payload))
+	req.Header.Set("Content-Type", "audio/mpeg")
+	req.Header.Set("Authorization", "Bearer "+host)
+	resp, err := http.DefaultClient.Do(req)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var body map[string]any
+	_ = json.NewDecoder(resp.Body).Decode(&body)
+	resp.Body.Close()
+	if resp.StatusCode != http.StatusRequestEntityTooLarge {
+		t.Fatalf("quota upload: %d %+v", resp.StatusCode, body)
+	}
+	// No partial temp/final file may be left behind.
+	dir, err := e.mgr.EnsureMediaDir(id)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if size := dirUsage(dir); size != 0 {
+		t.Fatalf("rejected upload left %d bytes in the media dir", size)
+	}
+}
+
+// A reconnecting broadcaster replaces the old ingest socket; the evicted
+// handler must not take the new broadcast down with it.
+func TestStreamIngestTakeover(t *testing.T) {
+	e := newTestEnv(t)
+	id, host, guest, _ := createStream(e, "Takeover")
+	ingestURL := "ws" + strings.TrimPrefix(e.srv.URL, "http") + "/api/v1/streams/" + id + "/ingest?token=" + host
+
+	streamLive := func() bool {
+		_, body := e.do("GET", "/api/v1/streams/"+id, guest, nil)
+		obj, _ := body["stream"].(map[string]any)
+		live, _ := obj["live"].(bool)
+		return live
+	}
+	waitLive := func(want bool) {
+		t.Helper()
+		deadline := time.Now().Add(3 * time.Second)
+		for streamLive() != want {
+			if time.Now().After(deadline) {
+				t.Fatalf("stream live state never became %v", want)
+			}
+			time.Sleep(20 * time.Millisecond)
+		}
+	}
+
+	conn1, _, err := websocket.DefaultDialer.Dial(ingestURL, nil)
+	if err != nil {
+		t.Fatalf("first ingest: %v", err)
+	}
+	defer conn1.Close()
+	waitLive(true)
+
+	conn2, _, err := websocket.DefaultDialer.Dial(ingestURL, nil)
+	if err != nil {
+		t.Fatalf("second ingest: %v", err)
+	}
+	defer conn2.Close()
+
+	// The server closes the superseded socket.
+	_ = conn1.SetReadDeadline(time.Now().Add(3 * time.Second))
+	if _, _, err := conn1.ReadMessage(); err == nil {
+		t.Fatal("superseded ingest socket is still open")
+	}
+	time.Sleep(150 * time.Millisecond)
+	if !streamLive() {
+		t.Fatal("superseded handler switched the new broadcast off")
+	}
+
+	frame := bytes.Repeat([]byte{0xFF, 0xF1, 0x50, 0x80, 0x01, 0x3F, 0xFC}, 4)
+	if err := conn2.WriteMessage(websocket.BinaryMessage, frame); err != nil {
+		t.Fatalf("new ingest write: %v", err)
+	}
+	deadline := time.Now().Add(3 * time.Second)
+	for {
+		_, body := e.do("GET", "/api/v1/streams/"+id+"/ticket", guest, nil)
+		if audio, _ := body["audio"].(bool); audio {
+			break
+		}
+		if time.Now().After(deadline) {
+			t.Fatalf("new publisher's audio never reached the hub: %+v", body)
+		}
+		time.Sleep(20 * time.Millisecond)
+	}
+
+	conn2.Close()
+	waitLive(false)
+}
+
+// TestRoomTrackLimitREST covers the SL_MAX_TRACKS contract at the API edge:
+// over-limit batches answer 413 room_full, the room keeps its existing tracks,
+// and room creation with too many seeded tracks leaves nothing behind.
+func TestRoomTrackLimitREST(t *testing.T) {
+	e := newTestEnvWithConfig(t, func(cfg *config.Config) {
+		cfg.MaxTracks = 3
+	})
+	id, host, _, _ := e.createRoom("Limit", true)
+
+	track := func(n int) model.Track {
+		return model.Track{Title: fmt.Sprintf("T%d", n), SourceURL: fmt.Sprintf("https://example.com/%d.mp3", n), IsDirect: true}
+	}
+	tracks := func(n int) []model.Track {
+		out := make([]model.Track, 0, n)
+		for i := 0; i < n; i++ {
+			out = append(out, track(i))
+		}
+		return out
+	}
+
+	// Adding exactly the limit works.
+	resp, body := e.do("POST", "/api/v1/rooms/"+id+"/tracks/add", host, map[string]any{"tracks": tracks(3)})
+	if resp.StatusCode != http.StatusOK || len(body["added"].([]any)) != 3 {
+		t.Fatalf("add 3 tracks: %d %+v", resp.StatusCode, body)
+	}
+	// The next batch would overflow: 413 without touching the room.
+	resp, body = e.do("POST", "/api/v1/rooms/"+id+"/tracks/add", host, map[string]any{"tracks": tracks(5)[3:]})
+	if resp.StatusCode != http.StatusRequestEntityTooLarge || body["error"] != "room_full" {
+		t.Fatalf("over-limit add: %d %+v", resp.StatusCode, body)
+	}
+	_, roomBody := e.do("GET", "/api/v1/rooms/"+id, host, nil)
+	room := roomBody["room"].(map[string]any)
+	if got := len(room["tracks"].([]any)); got != 3 {
+		t.Fatalf("room has %d tracks after rejected add, want 3", got)
+	}
+
+	// Creating a room already above the limit is refused (no orphan room).
+	resp, body = e.do("POST", "/api/v1/rooms", "", map[string]any{
+		"name": "TooMany", "tracks": tracks(5)[:4],
+	})
+	if resp.StatusCode != http.StatusRequestEntityTooLarge || body["error"] != "room_full" {
+		t.Fatalf("over-limit create: %d %+v", resp.StatusCode, body)
+	}
+}
+
+// TestTicketTTL covers the stream-ticket lifetime: long tracks get a grant that
+// outlives the media (duration + 2 minutes, capped at 24h), short tracks keep
+// the configured default.
+func TestTicketTTL(t *testing.T) {
+	e := newTestEnvWithConfig(t, func(cfg *config.Config) {
+		cfg.TicketTTL = 15 * time.Minute
+	})
+	id, host, _, _ := e.createRoom("Tickets", true)
+
+	long := 7200.0
+	resp, body := e.do("POST", "/api/v1/rooms/"+id+"/tracks/add", host, map[string]any{
+		"tracks": []model.Track{{
+			Title: "Long", SourceURL: e.upstream.URL + "/long.mp3",
+			IsDirect: true, Duration: &long,
+		}},
+	})
+	if resp.StatusCode != http.StatusOK {
+		t.Fatalf("add long track: %d %+v", resp.StatusCode, body)
+	}
+	longID := body["added"].([]any)[0].(map[string]any)["id"].(string)
+
+	_, ticket := e.do("GET", "/api/v1/rooms/"+id+"/ticket?trackID="+longID, host, nil)
+	expiresIn, _ := ticket["expiresIn"].(float64)
+	if expiresIn <= 7200 {
+		t.Fatalf("ticket for a 2h track expires too early: %v", expiresIn)
+	}
+	if expiresIn > 24*3600 {
+		t.Fatalf("ticket exceeds the 24h cap: %v", expiresIn)
+	}
+	// The minted ticket is actually accepted by the stream proxy.
+	sresp, err := http.Get(e.srv.URL + ticket["url"].(string))
+	if err != nil {
+		t.Fatal(err)
+	}
+	sresp.Body.Close()
+	if sresp.StatusCode != http.StatusOK {
+		t.Fatalf("fresh ticket rejected: %d", sresp.StatusCode)
+	}
+
+	// A short track keeps the configured default TTL.
+	short := 30.0
+	_, body = e.do("POST", "/api/v1/rooms/"+id+"/tracks/add", host, map[string]any{
+		"tracks": []model.Track{{
+			Title: "Short", SourceURL: e.upstream.URL + "/short.mp3",
+			IsDirect: true, Duration: &short,
+		}},
+	})
+	shortID := body["added"].([]any)[0].(map[string]any)["id"].(string)
+	_, ticket = e.do("GET", "/api/v1/rooms/"+id+"/ticket?trackID="+shortID, host, nil)
+	if got := ticket["expiresIn"].(float64); got != 900 {
+		t.Fatalf("short-track expiresIn = %v, want 900", got)
+	}
+}
+
+// TestStatePayloadRevision makes sure every state frame carries the monotonic
+// revision clients use to drop out-of-order updates.
+func TestStatePayloadRevision(t *testing.T) {
+	e := newTestEnv(t)
+	id, host, _, _ := e.createRoom("Revision", true)
+	_, body := e.do("POST", "/api/v1/rooms/"+id+"/tracks/add", host, map[string]any{
+		"tracks": []model.Track{{Title: "R", SourceURL: e.upstream.URL + "/r.mp3", IsDirect: true}},
+	})
+	first, ok := body["state"].(map[string]any)["revision"].(float64)
+	if !ok {
+		t.Fatalf("state payload lacks revision: %+v", body["state"])
+	}
+	_, body = e.do("POST", "/api/v1/rooms/"+id+"/pause", host, nil)
+	second, _ := body["revision"].(float64)
+	if second <= first {
+		t.Fatalf("revision did not advance: %v -> %v", first, second)
 	}
 }

@@ -3,6 +3,7 @@ package extract
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"io"
 	"net/http"
 	"net/http/httptest"
@@ -24,6 +25,37 @@ func TestNormalizeURL(t *testing.T) {
 		if _, err := NormalizeURL(bad); err == nil {
 			t.Fatalf("expected reject: %q", bad)
 		}
+	}
+}
+
+// A known audio extension must be recognised from the URL alone: when the
+// probe fails (404, no HEAD/Range support) the link is still accepted as a
+// direct source instead of falling through to yt-dlp.
+func TestDirectExtensionAcceptedWhenProbeFails(t *testing.T) {
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		http.NotFound(w, r)
+	}))
+	defer srv.Close()
+
+	e := New("", 10) // no yt-dlp: reaching it would fail with ErrToolMissing
+	res, err := e.Extract(context.Background(), srv.URL+"/missing.mp3")
+	if err != nil {
+		t.Fatalf("expected direct fallback for .mp3, got %v", err)
+	}
+	if len(res.Tracks) != 1 || !res.Tracks[0].IsDirect {
+		t.Fatalf("direct fallback: %+v", res.Tracks)
+	}
+}
+
+// .m3u/.pls files are rejected with a clear message, not by probing/yt-dlp.
+func TestPlaylistFileRejectedBeforeProbe(t *testing.T) {
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		t.Errorf("unexpected request to %s", r.URL.Path)
+	}))
+	defer srv.Close()
+
+	if _, err := New("", 10).Extract(context.Background(), srv.URL+"/radio.m3u"); !errors.Is(err, ErrUnsupported) {
+		t.Fatalf("want ErrUnsupported, got %v", err)
 	}
 }
 

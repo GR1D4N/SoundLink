@@ -224,6 +224,52 @@ extension String {
     var trimmed: String { trimmingCharacters(in: .whitespacesAndNewlines) }
 }
 
+/// Rules for server addresses typed by the user. Plain HTTP is only accepted
+/// for local endpoints (dev servers); anything reachable over the network must
+/// use HTTPS so tokens and audio never travel in clear text.
+enum ServerAddress {
+    /// True for loopback, `.local` names and private IPv4 ranges.
+    static func isLocalHost(_ rawHost: String) -> Bool {
+        let host = rawHost.lowercased().trimmingCharacters(in: CharacterSet(charactersIn: "[]"))
+        if host.isEmpty { return false }
+        if host == "localhost" || host == "::1" { return true }
+        if host.hasSuffix(".local") { return true }
+        if host.hasPrefix("127.") { return true }
+        let parts = host.split(separator: ".").compactMap { Int($0) }
+        guard parts.count == 4, parts.allSatisfy({ (0...255).contains($0) }) else { return false }
+        switch (parts[0], parts[1]) {
+        case (10, _), (192, 168): return true
+        case (172, 16...31): return true
+        default: return false
+        }
+    }
+
+    /// Normalizes a typed address into `scheme://host[:port]`. Returns nil when
+    /// the input is not a usable server address or when a non-local host asks
+    /// for plain `http`.
+    static func normalizeServer(_ raw: String) -> String? {
+        var text = raw.trimmed
+        guard !text.isEmpty else { return nil }
+        if !text.contains("://") {
+            // Bare host: private/loopback addresses default to http (local dev),
+            // everything else must go through https.
+            let hostPart = text.split(separator: "/").first.map(String.init) ?? text
+            let bareHost = hostPart.split(separator: ":").first.map(String.init) ?? hostPart
+            let local = isLocalHost(bareHost) || hostPart.hasPrefix("[::1]")
+            text = (local ? "http://" : "https://") + text
+        }
+        guard var comps = URLComponents(string: text), let host = comps.host, !host.isEmpty else { return nil }
+        if comps.scheme?.lowercased() == "ws" { comps.scheme = "http" }
+        if comps.scheme?.lowercased() == "wss" { comps.scheme = "https" }
+        guard let scheme = comps.scheme?.lowercased(), scheme == "http" || scheme == "https" else { return nil }
+        if scheme == "http", !isLocalHost(host) { return nil }
+        // URLComponents keeps IPv6 hosts in brackets; rebuild them explicitly.
+        let bareHost = host.trimmingCharacters(in: CharacterSet(charactersIn: "[]"))
+        let hostPart = bareHost.contains(":") ? "[\(bareHost)]" : bareHost
+        return scheme + "://" + hostPart + (comps.port.map { ":\($0)" } ?? "")
+    }
+}
+
 enum TimeFormat {
     static func clock(_ seconds: Double) -> String {
         guard seconds.isFinite, seconds >= 0 else { return "0:00" }

@@ -2,6 +2,13 @@
 # End-to-end smoke test against a running server (default http://127.0.0.1:8090).
 # Exercises: create -> addURL -> play/seek -> proxy stream -> upload -> Range.
 # Requires: curl, python3. Usage: SL_SERVER=http://host:port Scripts/smoke.sh [audio-url]
+#
+# The script does not start the server itself. With the built-in local source
+# (http://127.0.0.1:<free port>) the server must allow private/loopback addresses:
+#
+#   SL_ALLOW_PRIVATE_SOURCES=1 Scripts/run.sh
+#
+# Otherwise the SSRF guard rejects addURL with 400/502.
 set -euo pipefail
 S="${SL_SERVER:-http://127.0.0.1:8090}"
 AUDIO="${1:-}"
@@ -26,17 +33,28 @@ say "room $RID share $SHARE"
 
 if [ -z "$AUDIO" ]; then
   say "spin up a local audio source (python3 http.server)"
+  say "note: the server must run with SL_ALLOW_PRIVATE_SOURCES=1 for 127.0.0.1 sources"
   TMPD="$(mktemp -d)"
   python3 - "$TMPD" <<'PY'
 import sys, os
 data = bytes((i * 37) % 251 for i in range(200_000))
 open(os.path.join(sys.argv[1], "tone.mp3"), "wb").write(data)
 PY
-  (cd "$TMPD" && python3 -m http.server 8123 >/dev/null 2>&1) &
+  # A fixed port collides with whatever else the machine runs (a stale
+  # http.server on 8123 silently answers 404 for our file). The OS assigns a
+  # free port instead; override with SL_SMOKE_PORT when a fixed one is needed.
+  PORT="${SL_SMOKE_PORT:-0}"
+  (cd "$TMPD" && exec python3 -u -m http.server "$PORT" --bind 127.0.0.1 >"$TMPD/http.log" 2>&1) &
   HTTPD=$!
   trap 'kill $HTTPD 2>/dev/null || true; cleanup' EXIT
-  sleep 0.5
-  AUDIO="http://127.0.0.1:8123/tone.mp3"
+  BOUND=""
+  for _ in $(seq 1 50); do
+    BOUND="$(sed -n 's/.*port \([0-9][0-9]*\).*/\1/p' "$TMPD/http.log" | head -n 1)"
+    [ -n "$BOUND" ] && break
+    sleep 0.1
+  done
+  [ -n "$BOUND" ] || fail "local http.server did not start"
+  AUDIO="http://127.0.0.1:$BOUND/tone.mp3"
   SOURCE_FILE="$TMPD/tone.mp3"
 else
   SOURCE_FILE=""
@@ -46,7 +64,15 @@ say "addURL $AUDIO (async: 202 + очередь придёт по WebSocket)"
 CODE="$(curl -s -o /tmp/sl-smoke-add -w '%{http_code}' -X POST "$S/api/v1/rooms/$RID/tracks/addURL" \
   -H "Authorization: Bearer $HOST" -H 'Content-Type: application/json' \
   -d "{\"url\":\"$AUDIO\"}")"
-[ "$CODE" = "202" ] || fail "addURL returned $CODE: $(cat /tmp/sl-smoke-add)"
+if [ "$CODE" != "202" ]; then
+  case "$CODE" in
+    400|502)
+      printf '\033[1;33mHINT\033[0m addURL was rejected (%s). A local/private source needs\n' "$CODE" >&2
+      printf '      SL_ALLOW_PRIVATE_SOURCES=1 on the server (SSRF guard is on by default).\n' >&2
+      ;;
+  esac
+  fail "addURL returned $CODE: $(cat /tmp/sl-smoke-add)"
+fi
 TID=""
 for _ in $(seq 1 30); do
   TID="$(curl -fsS "$S/api/v1/rooms/$RID" -H "Authorization: Bearer $HOST" \

@@ -3,41 +3,102 @@
 # via {$SL_DOMAIN}.
 {
 	admin off
+	# ACME account e-mail (set by .env / deploy.sh); optional.
+	email {$SL_ACME_EMAIL}
 }
 
 {$SL_DOMAIN} {
-	encode zstd gzip
+	# Security headers for every response. HSTS is safe here: Caddy always
+	# serves this site over HTTPS (the HTTP listener only redirects).
+	header {
+		Strict-Transport-Security "max-age=31536000; includeSubDomains"
+		X-Frame-Options "DENY"
+		X-Content-Type-Options "nosniff"
+		Referrer-Policy "no-referrer"
+		-Server
+	}
 
-	# Long-running WebSocket + streaming: disable request timeouts, keep them
-	# streaming without buffering.
 	request_body {
 		max_size 256MB
 	}
 
+	# Access log without secrets: drop the WS token (query fallback) and the
+	# signed-stream `t` parameter. The client sends the WS token in
+	# `Authorization: Bearer`, which is not logged anyway.
+	log {
+		output stdout
+		format filter {
+			wrap console
+			fields {
+				request>uri query {
+					delete token
+					delete t
+				}
+				request>headers>Authorization delete
+			}
+		}
+	}
+
+	# Long-running WebSocket endpoints: no request/response timeouts.
 	handle /api/v1/rooms/*/ws {
 		reverse_proxy server:8090 {
 			transport http {
 				read_timeout 0
+				write_timeout 0
 			}
 		}
 	}
 
-	handle /stream/* {
+	handle /api/v1/streams/*/ws {
 		reverse_proxy server:8090 {
 			transport http {
 				read_timeout 0
+				write_timeout 0
 			}
 		}
 	}
 
-	handle {
+	# Broadcaster ingest (binary ADTS AAC frames).
+	handle /api/v1/streams/*/ingest {
 		reverse_proxy server:8090 {
-			header_up X-Forwarded-Proto https
+			transport http {
+				read_timeout 0
+				write_timeout 0
+			}
 		}
 	}
 
-	log {
-		output stdout
-		format console
+	# Audio proxy (HTTP Range + endless live stream): stream, never buffer,
+	# and do not compress.
+	handle /stream/* {
+		reverse_proxy server:8090 {
+			flush_interval -1
+			transport http {
+				read_timeout 0
+				write_timeout 0
+			}
+		}
+	}
+
+	# Invite landings (/r, /s, /j) are tiny inline HTML pages. They are the
+	# only place that needs a CSP; `default-src 'none'` blocks everything else.
+	handle /r/* {
+		header Content-Security-Policy "default-src 'none'; style-src 'unsafe-inline'; script-src 'unsafe-inline'"
+		reverse_proxy server:8090
+	}
+
+	handle /s/* {
+		header Content-Security-Policy "default-src 'none'; style-src 'unsafe-inline'; script-src 'unsafe-inline'"
+		reverse_proxy server:8090
+	}
+
+	handle /j/* {
+		header Content-Security-Policy "default-src 'none'; style-src 'unsafe-inline'; script-src 'unsafe-inline'"
+		reverse_proxy server:8090
+	}
+
+	handle {
+		encode zstd gzip
+		reverse_proxy server:8090
 	}
 }

@@ -5,6 +5,8 @@ import (
 	"strconv"
 	"sync"
 	"time"
+
+	"github.com/gorilla/websocket"
 )
 
 // liveHub fan-outs the broadcaster's ADTS AAC frames to HTTP listeners. It is
@@ -24,6 +26,11 @@ type liveRoom struct {
 	bytes     int64
 	at        time.Time
 	lastFrame time.Time
+	// ingest is the single broadcaster socket currently allowed to publish;
+	// ingestGen identifies its generation so a superseded handler can tell it
+	// no longer owns the stream.
+	ingest    *websocket.Conn
+	ingestGen int64
 }
 
 type liveSub struct {
@@ -53,14 +60,66 @@ func (h *liveHub) roomLocked(id string) *liveRoom {
 	return room
 }
 
-// publish appends a frame to the tail and fans it out.
+// claimIngest makes conn the only broadcaster socket for a stream and returns
+// a generation token. A previous publisher is evicted: its socket is closed so
+// a single stream can never be fed by two connections.
+func (h *liveHub) claimIngest(id string, conn *websocket.Conn) (gen int64) {
+	h.mu.Lock()
+	room := h.roomLocked(id)
+	old := room.ingest
+	room.ingestGen++
+	gen = room.ingestGen
+	room.ingest = conn
+	h.mu.Unlock()
+	if old != nil && old != conn {
+		_ = old.Close()
+	}
+	return gen
+}
+
+// isIngestOwner reports whether the given generation still owns publishing.
+func (h *liveHub) isIngestOwner(id string, gen int64) bool {
+	h.mu.Lock()
+	defer h.mu.Unlock()
+	room := h.rooms[id]
+	return room != nil && room.ingest != nil && room.ingestGen == gen
+}
+
+// releaseIngest gives up publishing rights for gen and reports whether gen
+// still owned the stream. Ownership check, live-state reset and tail drop
+// happen under one lock, so a superseded handler can never switch off a newer
+// publisher's broadcast.
+func (h *liveHub) releaseIngest(id string, gen int64) bool {
+	h.mu.Lock()
+	defer h.mu.Unlock()
+	room := h.rooms[id]
+	if room == nil || room.ingest == nil || room.ingestGen != gen {
+		return false
+	}
+	room.ingest = nil
+	room.live = false
+	// The old audio must not be replayed to a reconnecting listener.
+	room.buf = room.buf[:0]
+	room.lastFrame = time.Time{}
+	if len(room.subs) == 0 {
+		delete(h.rooms, id)
+	}
+	return true
+}
+
+// publish appends a frame to the tail and fans it out. Frames for unknown
+// rooms are dropped instead of resurrecting a room entry.
 func (h *liveHub) publish(id string, data []byte) {
 	if len(data) == 0 {
 		return
 	}
 	chunk := append([]byte(nil), data...)
 	h.mu.Lock()
-	room := h.roomLocked(id)
+	room := h.rooms[id]
+	if room == nil {
+		h.mu.Unlock()
+		return
+	}
 	// A long gap means the broadcaster switched source or stalled. Do not let
 	// new listeners receive a stale tail from before the gap (it would sound
 	// like a short looping fragment).
@@ -168,12 +227,21 @@ func (h *liveHub) unsubscribe(id string, sub *liveSub) int {
 	return len(room.subs)
 }
 
-// close drops all listeners of a finished stream.
+// close drops all listeners of a finished stream and closes the broadcaster's
+// socket so it cannot keep pushing audio into a deleted room.
 func (h *liveHub) close(id string) {
 	h.mu.Lock()
 	room := h.rooms[id]
 	delete(h.rooms, id)
+	var ingest *websocket.Conn
+	if room != nil {
+		ingest, room.ingest = room.ingest, nil
+		room.ingestGen++
+	}
 	h.mu.Unlock()
+	if ingest != nil {
+		_ = ingest.Close()
+	}
 	if room == nil {
 		return
 	}

@@ -24,7 +24,7 @@ enum StreamError: LocalizedError, Equatable {
     var errorDescription: String? {
         switch self {
         case .invalidServer:
-            return "Адрес сервера не похож на ссылку. Пример: https://soundlink.example.com"
+            return "Сервер должен использовать https://… (http:// разрешён только для локальных адресов). Пример: https://soundlink.example.com"
         case .network(let text): return "Сервер недоступен: \(text)"
         case .server(let text): return text
         case .notFound: return "Трансляция не найдена или уже завершилась"
@@ -558,11 +558,11 @@ final class StreamsStore {
 
     private func connectIngest(streamID: String, base: String, token: String) {
         ingestSocket?.finish()
-        guard let url = Self.wsURL(base: base, path: "/api/v1/streams/\(streamID)/ingest", token: token) else {
+        guard let url = Self.wsURL(base: base, path: "/api/v1/streams/\(streamID)/ingest") else {
             lastError = StreamError.invalidServer.errorDescription
             return
         }
-        guard let socket = StreamSocket(url: url) else { return }
+        let socket = StreamSocket(url: url, token: token)
         ingestSocket = socket
         socket.onStateChange = { [weak self, weak socket] state in
             guard let self, let socket, self.ingestSocket === socket else { return }
@@ -619,8 +619,9 @@ final class StreamsStore {
 
     private func sendAudio(_ data: Data) {
         guard isBroadcasting, !isMuted, ingestSocket != nil else { return }
-        ingestSocket?.send(data: data)
-        bytesSent += data.count
+        if ingestSocket?.send(data: data) == true {
+            bytesSent += data.count
+        }
     }
 
     private func startBitrateTimer() {
@@ -732,14 +733,17 @@ final class StreamsStore {
         return failure
     }
 
-    /// Best-effort synchronous DELETE on app quit so the room disappears at
-    /// once even if the process is about to exit.
+    /// Best-effort DELETE on app quit so the room disappears at once. The
+    /// request is fired asynchronously: blocking the main thread while the app
+    /// is terminating only froze the UI, and the server drops an idle broadcast
+    /// by itself ~15 s after the ingest socket goes away.
     private func stopHostBroadcastForTermination() {
         guard let id = controlStreamID,
               let savedStream = saved.first(where: { $0.id == id }),
               let token = savedStream.hostToken,
               let url = URL(string: savedStream.base + "/api/v1/streams/\(id)") else { return }
         capture.stop()
+        capture.restoreOriginalInputIfNeeded()
         capture.setMonitoring(false)
         isMonitoring = false
         isCapturing = false
@@ -756,21 +760,19 @@ final class StreamsStore {
         request.httpMethod = "DELETE"
         request.timeoutInterval = 2
         request.setValue("Bearer \(token)", forHTTPHeaderField: "Authorization")
-        let done = DispatchSemaphore(value: 0)
-        let task = session.dataTask(with: request) { _, _, _ in done.signal() }
-        task.resume()
-        _ = done.wait(timeout: .now() + 2)
+        session.dataTask(with: request) { _, _, _ in }.resume()
         removeSaved(id)
     }
 
     // MARK: - Chat
 
-    private func connectChat(streamID: String, base: String, token: String) {        chatSocket?.finish()
-        guard let url = Self.wsURL(base: base, path: "/api/v1/streams/\(streamID)/ws", token: token) else {
+    private func connectChat(streamID: String, base: String, token: String) {
+        chatSocket?.finish()
+        guard let url = Self.wsURL(base: base, path: "/api/v1/streams/\(streamID)/ws") else {
             connection = .offline
             return
         }
-        guard let socket = StreamSocket(url: url) else { return }
+        let socket = StreamSocket(url: url, token: token)
         chatSocket = socket
         connection = .connecting
         socket.onMessage = { [weak self] message in
@@ -815,9 +817,23 @@ final class StreamsStore {
             var attempt = 0
             while !Task.isCancelled {
                 attempt += 1
-                let delay = min(pow(2.0, Double(min(attempt, 4))), 20.0)
+                // Bounded retries with exponential backoff capped at 60 s: an
+                // unreachable server must not be polled for the whole session.
+                guard attempt <= Self.maxChatReconnectAttempts else {
+                    guard let self else { return }
+                    self.chatReconnectTask = nil
+                    if self.currentStream?.id == stream.id, self.connection != .online {
+                        self.lastError = "Чат недоступен: сервер не отвечает"
+                    }
+                    return
+                }
+                let delay = min(pow(2.0, Double(min(attempt + 1, 6))), 60.0)
                 try? await Task.sleep(nanoseconds: UInt64(delay * 1_000_000_000))
-                guard !Task.isCancelled, let self, self.currentStream?.id == stream.id else { return }
+                guard !Task.isCancelled, let self else { return }
+                guard self.currentStream?.id == stream.id else {
+                    self.chatReconnectTask = nil
+                    return
+                }
                 if self.connection == .online { return }
                 self.connectChat(streamID: stream.id, base: stream.base, token: token)
             }
@@ -1007,21 +1023,47 @@ final class StreamsStore {
 
     // MARK: - Background refresh (remove streams that ended elsewhere)
 
+    /// Consecutive failed refresh cycles before the background poller stops.
+    private static let maxRefreshFailures = 6
+    /// Chat reconnect attempts before the client gives up until the stream is
+    /// reopened.
+    private static let maxChatReconnectAttempts = 8
+
     private func startRefreshLoop() {
         refreshTask?.cancel()
         refreshTask = Task { [weak self] in
+            var failures = 0
             while !Task.isCancelled {
-                try? await Task.sleep(nanoseconds: 30_000_000_000)
-                guard let self, !self.saved.isEmpty else { continue }
-                await self.refreshSaved()
+                // 30 s idle cadence, backing off to 60 s while the server is
+                // unreachable; after enough consecutive failures the loop stops
+                // instead of polling an offline server forever.
+                let delay = min(30.0 * pow(2.0, Double(failures)), 60.0)
+                try? await Task.sleep(nanoseconds: UInt64(delay * 1_000_000_000))
+                guard !Task.isCancelled, let self else { return }
+                guard !self.saved.isEmpty else {
+                    failures = 0
+                    continue
+                }
+                let ok = await self.refreshSaved()
+                if ok {
+                    failures = 0
+                } else {
+                    failures += 1
+                    if failures >= Self.maxRefreshFailures { return }
+                }
             }
         }
     }
 
-    private func refreshSaved() async {
+    /// Returns false when every request in the pass failed (the server looks
+    /// unreachable), true otherwise.
+    private func refreshSaved() async -> Bool {
+        var attempted = false
+        var reachedServer = false
         for stream in saved where controlStreamID != stream.id {
             let token = stream.hostToken ?? userTokens[stream.id]?.token ?? stream.guestToken
             guard !token.isEmpty else { continue }
+            attempted = true
             do {
                 let resp = try await requestJSON(
                     "GET",
@@ -1030,6 +1072,7 @@ final class StreamsStore {
                     token: token,
                     timeout: 8
                 )
+                reachedServer = true
                 if let obj = resp["stream"] as? [String: Any], let fetched = StreamJSON.decodeStream(obj) {
                     if activeStreamID == stream.id {
                         info = fetched
@@ -1039,6 +1082,7 @@ final class StreamsStore {
                     }
                 }
             } catch StreamError.notFound {
+                reachedServer = true
                 if listeningStreamID == stream.id {
                     listeningStreamID = nil
                     playerRef?.exitLiveStreamMode()
@@ -1056,6 +1100,7 @@ final class StreamsStore {
             // Do not burst the server with requests.
             try? await Task.sleep(nanoseconds: 300_000_000)
         }
+        return !attempted || reachedServer
     }
 
     // MARK: - Links / helpers
@@ -1068,17 +1113,7 @@ final class StreamsStore {
     }
 
     static func normalizeServer(_ raw: String) -> String? {
-        var text = raw.trimmed
-        guard !text.isEmpty else { return nil }
-        if !text.contains("://") {
-            let local = text.hasPrefix("localhost") || text.hasPrefix("127.") || text.hasPrefix("[::1]")
-            text = (local ? "http://" : "https://") + text
-        }
-        guard var comps = URLComponents(string: text), let host = comps.host, !host.isEmpty else { return nil }
-        if comps.scheme?.lowercased() == "ws" { comps.scheme = "http" }
-        if comps.scheme?.lowercased() == "wss" { comps.scheme = "https" }
-        guard comps.scheme == "http" || comps.scheme == "https" else { return nil }
-        return comps.scheme! + "://" + host + (comps.port.map { ":\($0)" } ?? "")
+        ServerAddress.normalizeServer(raw)
     }
 
     /// Checks that the typed address is a SoundLink server (same behaviour as
@@ -1092,12 +1127,11 @@ final class StreamsStore {
         return resp
     }
 
-    private static func wsURL(base: String, path: String, token: String) -> URL? {
+    private static func wsURL(base: String, path: String) -> URL? {
         guard var comps = URLComponents(string: base + path) else { return nil }
-        let scheme = comps.scheme?.lowercased()
-        if scheme == "https" { comps.scheme = "wss" }
-        if scheme == "http" { comps.scheme = "ws" }
-        comps.queryItems = [URLQueryItem(name: "token", value: token)]
+        if comps.scheme?.lowercased() == "https" { comps.scheme = "wss" }
+        if comps.scheme?.lowercased() == "http" { comps.scheme = "ws" }
+        comps.queryItems = nil
         return comps.url
     }
 
