@@ -71,6 +71,7 @@ struct ContentView: View {
                 TrackEditorView(track: track)
                     .environment(store)
                     .environment(player)
+                    .presentationBackground(Color.black)
             }
         }
         .onAppear { installKeyMonitor() }
@@ -153,7 +154,7 @@ struct ContentView: View {
             }
             .buttonStyle(.plain)
             .focusEffectDisabled()
-            .help("Экспортировать выбранные треки в JSON-файл")
+            .help("Экспортировать выбранные треки в .lp-файл")
 
             Button {
                 deleteSelected()

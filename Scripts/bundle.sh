@@ -1,11 +1,11 @@
 #!/bin/bash
-# Builds lutnya and assembles a runnable .app bundle in dist/.
+# Builds LinkPlay and assembles a runnable .app bundle in dist/.
 # Usage: Scripts/bundle.sh [debug|release]
 set -euo pipefail
 cd "$(dirname "$0")/.."
 
 CONFIG="${1:-release}"
-APP_NAME="lutnya"
+APP_NAME="LinkPlay"
 swift build -c "$CONFIG"
 BIN_DIR="$(swift build -c "$CONFIG" --show-bin-path)"
 

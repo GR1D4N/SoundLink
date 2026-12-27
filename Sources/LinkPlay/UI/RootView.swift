@@ -25,7 +25,6 @@ struct RootView: View {
 
                     ContentView()
                         .frame(maxWidth: .infinity, maxHeight: .infinity)
-                        .glassRounded(cornerRadius: 24)
                 }
                 .padding(.horizontal, 12)
                 .padding(.top, 2)
@@ -94,6 +93,7 @@ struct RootView: View {
             PlaylistPickerView(prompt: prompt)
                 .environment(store)
                 .environment(player)
+                .presentationBackground(Color.black)
         }
     }
 
@@ -132,32 +132,32 @@ struct RootView: View {
         guard !didRunDevHooks else { return }
         didRunDevHooks = true
         let env = ProcessInfo.processInfo.environment
-        let snapshotPath = env["LUTNYA_SNAPSHOT"]
+        let snapshotPath = env["LINKPLAY_SNAPSHOT"]
         let testLinks: [String] = {
-            if let links = env["LUTNYA_TEST_LINKS"] {
+            if let links = env["LINKPLAY_TEST_LINKS"] {
                 return links.split(separator: ",").map { String($0).trimmed }.filter { !$0.isEmpty }
             }
-            if let single = env["LUTNYA_TEST_LINK"] { return [single] }
+            if let single = env["LINKPLAY_TEST_LINK"] { return [single] }
             return []
         }()
-        let autoplay = env["LUTNYA_AUTOPLAY"] == "1"
-        let quit = env["LUTNYA_SNAPSHOT_QUIT"] != nil
+        let autoplay = env["LINKPLAY_AUTOPLAY"] == "1"
+        let quit = env["LINKPLAY_SNAPSHOT_QUIT"] != nil
 
         guard snapshotPath != nil || !testLinks.isEmpty else { return }
 
-        let snapshotDelay = Double(env["LUTNYA_SNAPSHOT_DELAY"] ?? "2.5") ?? 2.5
-        let exportDelay = Double(env["LUTNYA_EXPORT_DELAY"] ?? "3.0") ?? 3.0
-        let snapshotSheet = env["LUTNYA_SNAPSHOT_SHEET"] == "1"
-        store.suppressPlaylistPrompt = env["LUTNYA_NO_PROMPT"] == "1"
+        let snapshotDelay = Double(env["LINKPLAY_SNAPSHOT_DELAY"] ?? "2.5") ?? 2.5
+        let exportDelay = Double(env["LINKPLAY_EXPORT_DELAY"] ?? "3.0") ?? 3.0
+        let snapshotSheet = env["LINKPLAY_SNAPSHOT_SHEET"] == "1"
+        store.suppressPlaylistPrompt = env["LINKPLAY_NO_PROMPT"] == "1"
 
         Task { [store, player] in
             for link in testLinks {
                 await store.importLink(link)
             }
-            if let name = env["LUTNYA_SELECT_PLAYLIST"] {
+            if let name = env["LINKPLAY_SELECT_PLAYLIST"] {
                 store.selectedPlaylistID = store.library.playlists.first { $0.name == name }?.id
             }
-            if let names = env["LUTNYA_SELECT_PLAYLISTS"] {
+            if let names = env["LINKPLAY_SELECT_PLAYLISTS"] {
                 store.clearPlaylistSelection()
                 for raw in names.split(separator: ";") {
                     if let playlist = store.library.playlists.first(where: { $0.name == String(raw).trimmed }) {
@@ -165,31 +165,31 @@ struct RootView: View {
                     }
                 }
             }
-            if let raw = env["LUTNYA_DROP_PATHS"], !raw.isEmpty {
+            if let raw = env["LINKPLAY_DROP_PATHS"], !raw.isEmpty {
                 let paths = raw.split(separator: ";").map { String($0).trimmed }.filter { !$0.isEmpty }
                 _ = store.acceptDroppedFileURLs(paths.map { URL(fileURLWithPath: $0) })
             }
-            if env["LUTNYA_UI_EXPORT"] == "selected-playlists" {
+            if env["LINKPLAY_UI_EXPORT"] == "selected-playlists" {
                 store.exportSelectedPlaylistsToFile()
             }
-            if let search = env["LUTNYA_SEARCH"] {
+            if let search = env["LINKPLAY_SEARCH"] {
                 store.searchText = search
             }
-            if let list = env["LUTNYA_SELECT_INDEXES"] {
+            if let list = env["LINKPLAY_SELECT_INDEXES"] {
                 let indexes = Set(list.split(separator: ",").compactMap { Int(String($0).trimmed) })
                 let ids = store.tracksInCurrentView.enumerated()
                     .filter { indexes.contains($0.offset) }
                     .map { $0.element.id }
                 store.selectTracks(Set(ids))
             }
-            if let list = env["LUTNYA_PICKER_INDEXES"] {
+            if let list = env["LINKPLAY_PICKER_INDEXES"] {
                 let indexes = Set(list.split(separator: ",").compactMap { Int(String($0).trimmed) })
                 let ids = store.tracksInCurrentView.enumerated()
                     .filter { indexes.contains($0.offset) }
                     .map { $0.element.id }
                 store.presentPlaylistPicker(for: ids)
             }
-            if let choice = env["LUTNYA_PICKER_CHOICE"], let prompt = store.pendingPlaylistPrompt {
+            if let choice = env["LINKPLAY_PICKER_CHOICE"], let prompt = store.pendingPlaylistPrompt {
                 // Simulates the picker result: `existing:<name>` entries (repeat separated by `;`)
                 // select any number of playlists, `new:<name>` fills/creates a new playlist.
                 try? await Task.sleep(nanoseconds: 300_000_000)
@@ -215,8 +215,8 @@ struct RootView: View {
                 store.applyPlaylistPicker(trackIDs: prompt.trackIDs, toPlaylistIDs: selected, newPlaylistName: newName)
                 store.pendingPlaylistPrompt = nil
             }
-            if let rawIndex = env["LUTNYA_EDIT_INDEX"], let index = Int(rawIndex),
-               env["LUTNYA_EDIT_TITLE"] == nil, env["LUTNYA_EDIT_ARTIST"] == nil {
+            if let rawIndex = env["LINKPLAY_EDIT_INDEX"], let index = Int(rawIndex),
+               env["LINKPLAY_EDIT_TITLE"] == nil, env["LINKPLAY_EDIT_ARTIST"] == nil {
                 let view = store.tracksInCurrentView
                 if view.indices.contains(index) {
                     store.presentTrackEditor(for: view[index].id)
@@ -225,8 +225,8 @@ struct RootView: View {
             if autoplay, let first = store.tracksInCurrentView.first {
                 player.play(track: first, queue: store.tracksInCurrentView)
             }
-            if let actionList = env["LUTNYA_ACTION"], !actionList.isEmpty {
-                let actionDelay = Double(env["LUTNYA_ACTION_DELAY"] ?? "2") ?? 2
+            if let actionList = env["LINKPLAY_ACTION"], !actionList.isEmpty {
+                let actionDelay = Double(env["LINKPLAY_ACTION_DELAY"] ?? "2") ?? 2
                 for rawAction in actionList.split(separator: ",") {
                     let action = String(rawAction).trimmed
                     try? await Task.sleep(nanoseconds: UInt64(actionDelay * 1_000_000_000))
@@ -258,21 +258,21 @@ struct RootView: View {
                 }
             }
 
-            if let rawIndex = env["LUTNYA_EDIT_INDEX"], let index = Int(rawIndex),
-               env["LUTNYA_EDIT_TITLE"] != nil || env["LUTNYA_EDIT_ARTIST"] != nil {
+            if let rawIndex = env["LINKPLAY_EDIT_INDEX"], let index = Int(rawIndex),
+               env["LINKPLAY_EDIT_TITLE"] != nil || env["LINKPLAY_EDIT_ARTIST"] != nil {
                 let view = store.tracksInCurrentView
                 if view.indices.contains(index) {
                     let target = view[index]
-                    let newTitle = env["LUTNYA_EDIT_TITLE"] ?? target.title
-                    let newArtist = env["LUTNYA_EDIT_ARTIST"] ?? target.artist
+                    let newTitle = env["LINKPLAY_EDIT_TITLE"] ?? target.title
+                    let newArtist = env["LINKPLAY_EDIT_ARTIST"] ?? target.artist
                     if let updated = store.updateTrackMetadata(trackID: target.id, title: newTitle, artist: newArtist) {
                         player.applyMetadataUpdate(updated)
                     }
                 }
             }
 
-            if let configPath = env["LUTNYA_EXPORT_CONFIG"] {
-                let spec = env["LUTNYA_EXPORT_CONFIG_KIND"] ?? "library"
+            if let configPath = env["LINKPLAY_EXPORT_CONFIG"] {
+                let spec = env["LINKPLAY_EXPORT_CONFIG_KIND"] ?? "library"
                 let request: ConfigExportRequest?
                 if spec == "library" {
                     request = .library
@@ -297,7 +297,7 @@ struct RootView: View {
                 }
             }
 
-            if let keyName = env["LUTNYA_POST_KEY"] {
+            if let keyName = env["LINKPLAY_POST_KEY"] {
                 try? await Task.sleep(nanoseconds: 500_000_000)
                 let keyCode: UInt16
                 let chars: String
@@ -346,7 +346,7 @@ struct RootView: View {
                 }
             }
 
-            if let exportPath = env["LUTNYA_EXPORT_LIBRARY"] {
+            if let exportPath = env["LINKPLAY_EXPORT_LIBRARY"] {
                 try? await Task.sleep(nanoseconds: UInt64(exportDelay * 1_000_000_000))
                 await MainActor.run {
                     if let data = try? Data(contentsOf: AppPaths.libraryURL) {

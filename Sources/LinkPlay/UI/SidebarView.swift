@@ -173,7 +173,7 @@ struct SidebarView: View {
             .buttonStyle(.plain)
             .focusEffectDisabled()
             .fixedSize(horizontal: true, vertical: false)
-            .help("Экспортировать выбранные плейлисты в один конфиг .la")
+            .help("Экспортировать выбранные плейлисты в один конфиг .lp")
 
             Button {
                 store.clearPlaylistSelection()

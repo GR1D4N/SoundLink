@@ -6,13 +6,13 @@ import UniformTypeIdentifiers
 enum AppPaths {
     static let supportDirectory: URL = {
         // Test hook: keep smoke tests away from the user's real library.
-        if let override = ProcessInfo.processInfo.environment["LUTNYA_SUPPORT_DIR"]?.trimmed, !override.isEmpty {
+        if let override = ProcessInfo.processInfo.environment["LINKPLAY_SUPPORT_DIR"]?.trimmed, !override.isEmpty {
             return URL(fileURLWithPath: override, isDirectory: true)
         }
         let fm = FileManager.default
         let base = fm.urls(for: .applicationSupportDirectory, in: .userDomainMask).first
             ?? URL(fileURLWithPath: NSHomeDirectory()).appendingPathComponent("Library/Application Support")
-        return base.appendingPathComponent("lutnya", isDirectory: true)
+        return base.appendingPathComponent("LinkPlay", isDirectory: true)
     }()
 
     static let libraryURL = supportDirectory.appendingPathComponent("library.json")
@@ -65,11 +65,11 @@ enum FileDropLoader {
 }
 
 enum DragPayload {
-    static let trackPrefix = "lutnya:track:"
+    static let trackPrefix = "linkplay:track:"
     /// App-private pasteboard type for dragged tracks. Keeping internal track drags off
     /// `public.plain-text` lets the window-wide file/folder target handle Finder drops
     /// everywhere without playlist rows or the content list intercepting them.
-    static let trackType = UTType("com.lutnya.track") ?? .data
+    static let trackType = UTType("com.linkplay.track") ?? .data
 
     /// Item provider for one or several dragged tracks.
     static func itemProvider(trackIDs: [UUID]) -> NSItemProvider {

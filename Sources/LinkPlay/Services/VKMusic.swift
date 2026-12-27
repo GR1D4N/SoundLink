@@ -207,7 +207,7 @@ final class VKMusic {
     }
 
     private func loginHosts() -> [(base: String, origin: String)] {
-        if let override = ProcessInfo.processInfo.environment["LUTNYA_VK_LOGIN_BASE"]?.trimmed, !override.isEmpty {
+        if let override = ProcessInfo.processInfo.environment["LINKPLAY_VK_LOGIN_BASE"]?.trimmed, !override.isEmpty {
             let trimmed = override.hasSuffix("/") ? String(override.dropLast()) : override
             if let comps = URLComponents(string: trimmed), let scheme = comps.scheme, let host = comps.host {
                 let port = comps.port.map { ":\($0)" } ?? ""
@@ -219,7 +219,7 @@ final class VKMusic {
     }
 
     private func apiBases() -> [String] {
-        if let override = ProcessInfo.processInfo.environment["LUTNYA_VK_API_BASE"]?.trimmed, !override.isEmpty {
+        if let override = ProcessInfo.processInfo.environment["LINKPLAY_VK_API_BASE"]?.trimmed, !override.isEmpty {
             return [override]
         }
         return Self.apiSeeds

@@ -2,13 +2,13 @@ import SwiftUI
 import AppKit
 
 @main
-struct LutnyaApp: App {
+struct LinkPlayApp: App {
     @NSApplicationDelegateAdaptor(AppDelegate.self) private var appDelegate
     @State private var store = LibraryStore()
     @State private var player = AudioPlayer()
 
     var body: some Scene {
-        Window("lutnya", id: "main") {
+        Window("LinkPlay", id: "main") {
             RootView()
                 .environment(store)
                 .environment(player)
@@ -33,6 +33,7 @@ struct LutnyaApp: App {
 final class AppDelegate: NSObject, NSApplicationDelegate {
     func applicationDidFinishLaunching(_ notification: Notification) {
         NSApp.setActivationPolicy(.regular)
+        NSApp.appearance = NSAppearance(named: .darkAqua)
         NSApp.activate(ignoringOtherApps: true)
     }
 

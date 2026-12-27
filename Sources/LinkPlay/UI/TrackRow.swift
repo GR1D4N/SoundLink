@@ -121,19 +121,9 @@ struct TrackRow: View {
         } label: {
             ZStack {
                 if isSelected {
-                    Circle()
-                        .fill(
-                            LinearGradient(
-                                colors: [Theme.accent, Theme.accentStrong],
-                                startPoint: .topLeading,
-                                endPoint: .bottomTrailing
-                            )
-                        )
-                        .frame(width: 22, height: 22)
-                        .shadow(color: Theme.accent.opacity(0.55), radius: 6, y: 2)
                     Image(systemName: "checkmark")
-                        .font(.system(size: 9, weight: .heavy))
-                        .foregroundStyle(.white)
+                        .font(.system(size: 12, weight: .semibold))
+                        .foregroundStyle(Theme.accent)
                 } else if isCurrent {
                     Image(systemName: isPlaying ? "speaker.wave.2.fill" : "speaker.fill")
                         .font(.system(size: 11, weight: .semibold))

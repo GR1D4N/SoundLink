@@ -14,35 +14,12 @@ struct TopBar: View {
         ZStack {
             WindowDragArea()
 
-            HStack(spacing: 14) {
-                HStack(spacing: 9) {
-                    ZStack {
-                        Circle()
-                            .fill(
-                                LinearGradient(
-                                    colors: [Color(hex: 0xB79CFF), Color(hex: 0x6C4DFF)],
-                                    startPoint: .topLeading,
-                                    endPoint: .bottomTrailing
-                                )
-                            )
-                        Image(systemName: "link")
-                            .font(.system(size: 13, weight: .heavy))
-                            .foregroundStyle(.white)
-                    }
-                    .frame(width: 30, height: 30)
-                    .overlay(
-                        Circle().strokeBorder(Color.white.opacity(0.34), lineWidth: 0.8)
-                    )
-                    .shadow(color: Color(hex: 0x6C4DFF).opacity(0.45), radius: 8, y: 3)
-
-                    Text("lutnya")
-                        .font(.system(size: 17, weight: .bold, design: .rounded))
-                        .foregroundStyle(Theme.text)
-                }
-                .padding(.leading, 78)
-                .fixedSize()
-
-                Spacer(minLength: 12)
+            HStack(spacing: 12) {
+                Text("LinkPlay")
+                    .font(.system(size: 17, weight: .bold, design: .rounded))
+                    .foregroundStyle(Theme.text)
+                    .padding(.leading, 66)
+                    .frame(width: 232, alignment: .leading)
 
                 GlassGroup(spacing: 10) {
                     HStack(spacing: 10) {
@@ -60,12 +37,12 @@ struct TopBar: View {
                         }
                         .padding(.horizontal, 14)
                         .frame(height: 40)
+                        .frame(maxWidth: .infinity)
                         .glassCapsule(tint: linkFocused ? Theme.accent.opacity(0.20) : nil)
                         .overlay(
                             Capsule()
                                 .strokeBorder(linkFocused ? Theme.accent.opacity(0.85) : Color.clear, lineWidth: 1.2)
                         )
-                        .frame(maxWidth: 600)
 
                         Button(action: submit) {
                             ZStack {
@@ -93,8 +70,7 @@ struct TopBar: View {
                         .help("Добавить (Enter)")
                     }
                 }
-
-                Spacer(minLength: 12)
+                .frame(maxWidth: .infinity)
 
                 HStack(spacing: 8) {
                     Image(systemName: "magnifyingglass")
@@ -121,8 +97,8 @@ struct TopBar: View {
                 .padding(.horizontal, 14)
                 .frame(width: 216, height: 40)
                 .glassCapsule()
-                .padding(.trailing, 14)
             }
+            .padding(.horizontal, 12)
         }
         .frame(height: 64)
         .onChange(of: store.linkFocusRequest) { _, _ in

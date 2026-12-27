@@ -108,7 +108,7 @@ final class LibraryStore {
                 }
             }
         } catch {
-            NSLog("lutnya: failed to decode library.json: \(error)")
+            NSLog("LinkPlay: failed to decode library.json: \(error)")
         }
     }
 
@@ -274,7 +274,7 @@ final class LibraryStore {
             let data = try encoder.encode(library)
             try data.write(to: AppPaths.libraryURL, options: .atomic)
         } catch {
-            NSLog("lutnya: failed to save library.json: \(error)")
+            NSLog("LinkPlay: failed to save library.json: \(error)")
         }
     }
 
@@ -357,7 +357,7 @@ final class LibraryStore {
                 try await importDirectory(directory)
                 return
             }
-            // A lutnya config (local .la/.json or a direct config link) is imported as a
+            // A LinkPlay config (local .lp/.json or a direct config link) is imported as a
             // library/playlist config instead of being sent through audio extraction.
             if let configData = try await ConfigTransfer.loadConfigIfPresent(from: url) {
                 try importConfig(configData)
@@ -426,7 +426,7 @@ final class LibraryStore {
         return "треков"
     }
 
-    // MARK: - Config import (lutnya .la / .json)
+    // MARK: - Config import (LinkPlay .lp / .json)
 
     private struct ConfigBatchResult {
         var newTracks = 0
@@ -516,7 +516,7 @@ final class LibraryStore {
         return result
     }
 
-    /// Imports a single lutnya config. Full-library and playlist configs auto-add/merge
+    /// Imports a single LinkPlay config. Full-library and playlist configs auto-add/merge
     /// playlists by name; plain track lists open the playlist picker. Tracks are de-duplicated
     /// by canonical link, playlist refs by track ID, and missing local files are skipped.
     private func importConfig(_ data: Data) throws {
@@ -669,7 +669,7 @@ final class LibraryStore {
             showToast("Не удалось подготовить конфиг", error: true)
             return
         }
-        presentExportSavePanel(data: data, suggestedName: "lutnya.\(ConfigTransfer.fileExtension)")
+        presentExportSavePanel(data: data, suggestedName: "LinkPlay.\(ConfigTransfer.fileExtension)")
     }
 
     func exportPlaylistToFile(_ playlistID: UUID) {
@@ -681,7 +681,7 @@ final class LibraryStore {
         presentExportSavePanel(data: data, suggestedName: exportFileName(playlist.name))
     }
 
-    /// Exports all Shift-selected playlists as one `.la` config and clears the batch
+    /// Exports all Shift-selected playlists as one `.lp` config and clears the batch
     /// selection after the file has actually been saved.
     func exportSelectedPlaylistsToFile() {
         let selected = selectedPlaylistsInOrder
@@ -694,7 +694,7 @@ final class LibraryStore {
         if selected.count == 1 {
             suggestedName = exportFileName(selected[0].name)
         } else {
-            suggestedName = "lutnya — Выбранные плейлисты.\(ConfigTransfer.fileExtension)"
+            suggestedName = "LinkPlay — Выбранные плейлисты.\(ConfigTransfer.fileExtension)"
         }
         presentExportSavePanel(data: data, suggestedName: suggestedName) { [weak self] in
             self?.clearPlaylistSelection()
@@ -704,19 +704,19 @@ final class LibraryStore {
     func exportTracksToFile(_ trackIDs: [UUID]) {
         guard !trackIDs.isEmpty,
               let data = exportConfigData(for: .tracks(trackIDs)) else { return }
-        presentExportSavePanel(data: data, suggestedName: "lutnya — Выбранные треки.\(ConfigTransfer.fileExtension)")
+        presentExportSavePanel(data: data, suggestedName: "LinkPlay — Выбранные треки.\(ConfigTransfer.fileExtension)")
     }
 
     private func exportFileName(_ base: String) -> String {
         let invalid = CharacterSet(charactersIn: "/:\\?%*|\"<>")
         let cleaned = base.components(separatedBy: invalid).joined(separator: " ").trimmed
         let safe = cleaned.isEmpty ? "Плейлист" : cleaned
-        return "lutnya — \(safe).\(ConfigTransfer.fileExtension)"
+        return "LinkPlay — \(safe).\(ConfigTransfer.fileExtension)"
     }
 
-    /// Custom `.la` document type (JSON inside) used by the export save panel.
+    /// Custom `.lp` document type (JSON inside) used by the export save panel.
     private static let configContentType: UTType = {
-        if let declared = UTType("com.lutnya.config"),
+        if let declared = UTType("com.linkplay.config"),
            declared.tags[.filenameExtension]?.contains(ConfigTransfer.fileExtension) == true {
             return declared
         }
@@ -724,7 +724,7 @@ final class LibraryStore {
     }()
 
     /// `NSSavePanel` may append the allowed extension even when the suggested name already
-    /// contains it (`config.la.la`). Collapse repeated native extensions before writing.
+    /// contains it (`config.lp.lp`). Collapse repeated native extensions before writing.
     private static func normalizedExportURL(_ url: URL) -> URL {
         let expected = ConfigTransfer.fileExtension.lowercased()
         let originalExtension = url.pathExtension
@@ -738,7 +738,7 @@ final class LibraryStore {
 
     private func presentExportSavePanel(data: Data, suggestedName: String, onSuccess: (() -> Void)? = nil) {
         let url: URL
-        if let override = ProcessInfo.processInfo.environment["LUTNYA_SAVE_PANEL_PATH"]?.trimmed, !override.isEmpty {
+        if let override = ProcessInfo.processInfo.environment["LINKPLAY_SAVE_PANEL_PATH"]?.trimmed, !override.isEmpty {
             // Dev hook: lets headless UI tests exercise the real export path without a modal panel.
             url = Self.normalizedExportURL(URL(fileURLWithPath: override))
         } else {

@@ -367,11 +367,25 @@ final class AudioPlayer {
         isLoading = false
         isPlaying = false
         player.pause()
+        let failedTrack = currentTrack
         if let itemError = player.currentItem?.error {
-            NSLog("lutnya: playback failed: %@ | underlying: %@", message, String(describing: itemError))
+            NSLog("LinkPlay: playback failed: %@ | underlying: %@", message, String(describing: itemError))
         } else {
-            NSLog("lutnya: playback failed: %@", message)
+            NSLog("LinkPlay: playback failed: %@", message)
         }
+        // Drop the failed item so its late notifications/ticks cannot leak into the next load.
+        player.replaceCurrentItem(with: nil)
+
+        // Auto-skip: a playback error moves on to the next queue item instead of stopping.
+        if queueIndex + 1 < queue.count {
+            let skippedTitle = failedTrack?.displayTitle ?? "трек"
+            queueIndex += 1
+            loadCurrent(autoPlay: true)
+            // RootView surfaces errorMessage as a toast; the next track is already loading.
+            errorMessage = "Пропущен трек «\(skippedTitle)»: \(message)"
+            return
+        }
+
         errorMessage = message
         updateNowPlaying()
     }

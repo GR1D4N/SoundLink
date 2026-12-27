@@ -79,7 +79,7 @@ func renderIcon(pixelSize: Int) -> NSBitmapImageRep {
 
     // Glyph: chain link + play triangle in the center
     let config = NSImage.SymbolConfiguration(pointSize: s * 0.46, weight: .bold)
-    if let rawSymbol = NSImage(systemSymbolName: "link", accessibilityDescription: "lutnya")?.withSymbolConfiguration(config) {
+    if let rawSymbol = NSImage(systemSymbolName: "link", accessibilityDescription: "LinkPlay")?.withSymbolConfiguration(config) {
         let glyph = tinted(rawSymbol, color: NSColor.white.withAlphaComponent(0.97))
         let gw = glyph.size.width
         let gh = glyph.size.height
