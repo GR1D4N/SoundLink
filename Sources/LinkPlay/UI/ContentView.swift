@@ -12,8 +12,9 @@ struct ContentView: View {
 
     var body: some View {
         @Bindable var store = store
-        let tracks = store.tracksInCurrentView
-        let totalDuration = tracks.reduce(0.0) { $0 + ($1.duration ?? 0) }
+        let view = store.trackListView
+        let tracks = view.tracks
+        let totalDuration = view.totalDuration
 
         ZStack {
             VStack(spacing: 0) {
@@ -30,13 +31,13 @@ struct ContentView: View {
                                 Color.clear
                                     .frame(height: 0)
                                     .id("list-top")
-                                ForEach(Array(tracks.enumerated()), id: \.element.id) { index, track in
+                                ForEach(view.rows) { row in
                                     TrackRow(
-                                        track: track,
-                                        index: index,
+                                        track: tracks[row.index],
+                                        index: row.index,
                                         tracks: tracks,
-                                        isCurrent: player.currentTrack?.id == track.id,
-                                        isPlaying: player.isPlaying && player.currentTrack?.id == track.id
+                                        isCurrent: player.currentTrack?.id == row.id,
+                                        isPlaying: player.isPlaying && player.currentTrack?.id == row.id
                                     )
                                 }
                             }
@@ -50,16 +51,16 @@ struct ContentView: View {
                         .onChange(of: store.selectedPlaylistID) { _, _ in
                             proxy.scrollTo("list-top", anchor: .top)
                         }
-                        .onChange(of: store.searchText) { _, _ in
+                        .onChange(of: store.appliedSearchQuery) { _, _ in
                             proxy.scrollTo("list-top", anchor: .top)
                         }
                     }
                 }
             }
         }
-        .onChange(of: store.tracksInCurrentView.map(\.id)) { _, ids in
+        .onChange(of: store.viewRevision) { _, _ in
             // Keep the selection in sync with what is actually visible in this view.
-            store.pruneSelection(keeping: Set(ids))
+            store.pruneSelectionToVisible()
         }
         .onChange(of: store.pendingPlaylistPrompt) { oldValue, newValue in
             if oldValue != nil, newValue == nil, promptCameFromSelection {
@@ -258,7 +259,7 @@ struct ContentView: View {
     // MARK: - Header meta
 
     private func metaText(tracks: [Track], totalDuration: Double) -> String {
-        guard !store.searchText.trimmed.isEmpty else {
+        guard !store.appliedSearchQuery.isEmpty else {
             return TimeFormat.tracksMeta(count: tracks.count, duration: totalDuration)
         }
         return "Найдено: \(TimeFormat.tracksMeta(count: tracks.count, duration: totalDuration))"
@@ -266,7 +267,7 @@ struct ContentView: View {
 
     @ViewBuilder
     private var emptyState: some View {
-        let searching = !store.searchText.trimmed.isEmpty
+        let searching = !store.appliedSearchQuery.isEmpty
         let inPlaylist = store.selectedPlaylistID != nil
 
         VStack(spacing: 14) {

@@ -181,7 +181,7 @@ struct RootView: View {
                 store.exportSelectedPlaylistsToFile()
             }
             if let search = env["LINKPLAY_SEARCH"] {
-                store.searchText = search
+                store.setSearchImmediately(search)
             }
             if let list = env["LINKPLAY_SELECT_INDEXES"] {
                 let indexes = Set(list.split(separator: ",").compactMap { Int(String($0).trimmed) })
@@ -348,6 +348,7 @@ struct RootView: View {
                     print("[dev] snapshot -> \(snapshotPath) | tracks=\(store.library.tracks.count) playlists=\(store.library.playlists.count) current=\(current) playing=\(player.isPlaying) loading=\(player.isLoading) t=\(String(format: "%.1f", player.currentTime))/\(String(format: "%.1f", player.duration)) error=\(player.errorMessage ?? "nil") toast=\(store.toast?.text ?? "nil") queue=\(player.queue.count) [\(queue)] vol=\(String(format: "%.2f", player.volume)) repeat=\(player.isRepeatEnabled) sel=\(store.selectedTrackIDs.count) prompt=\(store.pendingPlaylistPrompt != nil) view=\(store.tracksInCurrentView.count) psel=[\(playlistSelection)] link=[\(linkDraft)]")
                     fflush(stdout)
                     if quit {
+                        store.flushPendingSaveAndWait()
                         fflush(stdout)
                         exit(0)
                     }
@@ -357,6 +358,7 @@ struct RootView: View {
             if let exportPath = env["LINKPLAY_EXPORT_LIBRARY"] {
                 try? await Task.sleep(nanoseconds: UInt64(exportDelay * 1_000_000_000))
                 await MainActor.run {
+                    store.flushPendingSaveAndWait()
                     if let data = try? Data(contentsOf: AppPaths.libraryURL) {
                         try? data.write(to: URL(fileURLWithPath: exportPath))
                     }

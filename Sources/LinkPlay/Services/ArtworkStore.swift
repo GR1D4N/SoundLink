@@ -29,7 +29,9 @@ final class ArtworkStore {
 
         let remote = track.thumbnailURL.flatMap { URL(string: $0) }
         let url = diskURL(for: key)
-        let task = Task<NSImage?, Never> { [weak self] in
+        // Off the main actor: disk reads, image decoding and downloads must not block
+        // scrolling of the track list.
+        let task = Task.detached(priority: .utility) { () -> NSImage? in
             // 1. Disk cache
             if let data = try? Data(contentsOf: url), let image = NSImage(data: data), image.isValid {
                 return image
@@ -45,7 +47,6 @@ final class ArtworkStore {
                 return nil
             }
             try? data.write(to: url, options: .atomic)
-            _ = self
             return image
         }
         inFlight[key] = task

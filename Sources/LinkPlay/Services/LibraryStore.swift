@@ -26,18 +26,33 @@ final class LibraryStore {
         let trackID: UUID
     }
 
-    private(set) var library: Library
+    private(set) var library: Library {
+        didSet { invalidateViewCache() }
+    }
+    /// Bumped whenever the list visible in the content view may have changed: any library
+    /// mutation, playlist switch or the applied (debounced) search query.
+    private(set) var viewRevision: Int = 0
+    /// Trimmed search query actually applied to the visible list (updated after debounce).
+    private(set) var appliedSearchQuery: String = ""
     var selectedPlaylistID: UUID? {
         didSet {
             if oldValue != selectedPlaylistID {
                 clearSelection()
                 clearPlaylistSelection()
+                invalidateViewCache()
             }
         }
     }
     var searchText: String = "" {
         didSet {
-            if oldValue != searchText { clearSelection() }
+            guard oldValue != searchText else { return }
+            clearSelection()
+            if searchText.trimmed.isEmpty {
+                // Clearing the field shows the full list immediately.
+                applySearchNow()
+            } else {
+                scheduleSearchDebounce()
+            }
         }
     }
     private(set) var isAdding: Bool = false
@@ -59,6 +74,35 @@ final class LibraryStore {
     var suppressPlaylistPrompt = false
 
     @ObservationIgnored private var toastTask: Task<Void, Never>?
+    @ObservationIgnored private var searchDebounceTask: Task<Void, Never>?
+    @ObservationIgnored private var saveDebounceTask: Task<Void, Never>?
+    @ObservationIgnored private var needsSave = false
+    @ObservationIgnored private let saveQueue = DispatchQueue(label: "com.linkplay.library-save", qos: .utility)
+    @ObservationIgnored private var terminationObserver: NSObjectProtocol?
+
+    // O(1) indices into `library.tracks`, kept in sync on every mutation.
+    @ObservationIgnored private var trackIndexByID: [UUID: Int] = [:]
+    @ObservationIgnored private var trackIndexByLink: [String: Int] = [:]
+    @ObservationIgnored private var searchKeysByID: [UUID: String] = [:]
+    @ObservationIgnored private var indicesValid = false
+
+    // Cached list for the content view, rebuilt only when `viewRevision` changes.
+    @ObservationIgnored private var cachedView: TrackListView?
+
+    /// Lightweight row reference for `ForEach` (no per-render `Array(enumerated())` copy).
+    struct TrackListRow: Identifiable {
+        let id: UUID
+        let index: Int
+    }
+
+    /// Everything the content view derives from the library and selection/search inputs.
+    struct TrackListView {
+        let tracks: [Track]
+        let rows: [TrackListRow]
+        let totalDuration: Double
+        let idSet: Set<UUID>
+        let revision: Int
+    }
 
     init() {
         AppPaths.ensureDirectories()
@@ -67,6 +111,144 @@ final class LibraryStore {
         _ = VKMusic.shared
         self.library = Library()
         load()
+        terminationObserver = NotificationCenter.default.addObserver(
+            forName: NSApplication.willTerminateNotification,
+            object: nil,
+            queue: .main
+        ) { [weak self] _ in
+            MainActor.assumeIsolated {
+                self?.flushPendingSaveAndWait()
+            }
+        }
+    }
+
+    // MARK: - View cache / indices / search debounce
+
+    private func invalidateViewCache() {
+        cachedView = nil
+        viewRevision &+= 1
+    }
+
+    private func scheduleSearchDebounce() {
+        searchDebounceTask?.cancel()
+        searchDebounceTask = Task { @MainActor [weak self] in
+            try? await Task.sleep(nanoseconds: 180_000_000)
+            guard !Task.isCancelled else { return }
+            self?.applySearchNow()
+        }
+    }
+
+    private func applySearchNow() {
+        searchDebounceTask?.cancel()
+        searchDebounceTask = nil
+        let query = searchText.trimmed
+        guard appliedSearchQuery != query else { return }
+        appliedSearchQuery = query
+        invalidateViewCache()
+    }
+
+    /// Applies a search query immediately (headless dev hooks cannot wait for the debounce).
+    func setSearchImmediately(_ text: String) {
+        if searchText != text { searchText = text }
+        applySearchNow()
+    }
+
+    private func rebuildTrackIndices() {
+        let count = library.tracks.count
+        trackIndexByID.removeAll(keepingCapacity: true)
+        trackIndexByLink.removeAll(keepingCapacity: true)
+        searchKeysByID.removeAll(keepingCapacity: true)
+        trackIndexByID.reserveCapacity(count)
+        trackIndexByLink.reserveCapacity(count)
+        searchKeysByID.reserveCapacity(count)
+        for (index, track) in library.tracks.enumerated() {
+            trackIndexByID[track.id] = index
+            let key = LibraryStore.canonicalLinkKey(track.sourceURL)
+            if trackIndexByLink[key] == nil { trackIndexByLink[key] = index }
+            searchKeysByID[track.id] = LibraryStore.searchKey(for: track)
+        }
+        indicesValid = true
+    }
+
+    private func ensureTrackIndices() {
+        if !indicesValid { rebuildTrackIndices() }
+    }
+
+    private func trackIndex(for id: UUID) -> Int? {
+        ensureTrackIndices()
+        guard let index = trackIndexByID[id] else { return nil }
+        if library.tracks.indices.contains(index), library.tracks[index].id == id {
+            return index
+        }
+        rebuildTrackIndices()
+        guard let rebuilt = trackIndexByID[id],
+              library.tracks.indices.contains(rebuilt),
+              library.tracks[rebuilt].id == id else { return nil }
+        return rebuilt
+    }
+
+    nonisolated private static func searchKey(for track: Track) -> String {
+        (track.displayTitle + "\n" + track.artist).lowercased()
+    }
+
+    /// Cached tracks/rows/total duration for the content view. The getter reads the
+    /// observable `viewRevision`, so SwiftUI re-evaluates only when the list actually changes.
+    var trackListView: TrackListView {
+        let revision = viewRevision
+        if let cached = cachedView, cached.revision == revision {
+            return cached
+        }
+        let built = buildTrackListView(revision: revision)
+        cachedView = built
+        return built
+    }
+
+    private func buildTrackListView(revision: Int) -> TrackListView {
+        ensureTrackIndices()
+        let base: [Track]
+        if let playlist = selectedPlaylist {
+            base = playlist.trackIDs.compactMap { id in
+                guard let index = trackIndexByID[id],
+                      library.tracks.indices.contains(index),
+                      library.tracks[index].id == id else { return nil }
+                return library.tracks[index]
+            }
+        } else {
+            base = library.tracks.sorted { $0.addedAt > $1.addedAt }
+        }
+
+        let query = appliedSearchQuery
+        let tracks: [Track]
+        let totalDuration: Double
+        if query.isEmpty {
+            tracks = base
+            totalDuration = base.reduce(0.0) { $0 + ($1.duration ?? 0) }
+        } else {
+            let needle = query.lowercased()
+            var filtered: [Track] = []
+            var duration = 0.0
+            for track in base {
+                let key = searchKeysByID[track.id] ?? LibraryStore.searchKey(for: track)
+                if key.contains(needle) {
+                    filtered.append(track)
+                    duration += track.duration ?? 0
+                }
+            }
+            tracks = filtered
+            totalDuration = duration
+        }
+
+        let rows = tracks.enumerated().map { TrackListRow(id: $0.element.id, index: $0.offset) }
+        var idSet = Set<UUID>()
+        idSet.reserveCapacity(tracks.count)
+        for track in tracks { idSet.insert(track.id) }
+        return TrackListView(
+            tracks: tracks,
+            rows: rows,
+            totalDuration: totalDuration,
+            idSet: idSet,
+            revision: revision
+        )
     }
 
     // MARK: - Persistence
@@ -168,6 +350,7 @@ final class LibraryStore {
             library.playlists[i].trackIDs = ids
         }
 
+        rebuildTrackIndices()
         return (library.tracks != beforeTracks || library.playlists != beforePlaylists, missingLocal)
     }
 
@@ -263,7 +446,47 @@ final class LibraryStore {
         return comps.string ?? trimmed.lowercased()
     }
 
+    /// Coalesces rapid mutations and writes `library.json` off the main thread after a short
+    /// debounce. Call `flushPendingSaveAndWait()` on termination / before a headless exit.
     private func save() {
+        needsSave = true
+        saveDebounceTask?.cancel()
+        saveDebounceTask = Task { @MainActor [weak self] in
+            try? await Task.sleep(nanoseconds: 350_000_000)
+            guard !Task.isCancelled else { return }
+            self?.flushPendingSave()
+        }
+    }
+
+    /// Starts writing the latest library snapshot on the serial background queue.
+    func flushPendingSave() {
+        saveDebounceTask?.cancel()
+        saveDebounceTask = nil
+        guard needsSave else { return }
+        needsSave = false
+        let snapshot = library
+        let url = AppPaths.libraryURL
+        saveQueue.async {
+            LibraryStore.writeLibrary(snapshot, to: url)
+        }
+    }
+
+    /// Synchronous flush used on app termination and by headless tests that call `exit(0)`.
+    /// Always drains queued background writes so a just-started async save cannot be lost.
+    func flushPendingSaveAndWait() {
+        saveDebounceTask?.cancel()
+        saveDebounceTask = nil
+        let snapshot = needsSave ? library : nil
+        needsSave = false
+        let url = AppPaths.libraryURL
+        saveQueue.sync {
+            if let snapshot {
+                LibraryStore.writeLibrary(snapshot, to: url)
+            }
+        }
+    }
+
+    nonisolated private static func writeLibrary(_ library: Library, to url: URL) {
         let encoder = JSONEncoder()
         encoder.dateEncodingStrategy = .custom { date, encoder in
             var container = encoder.singleValueContainer()
@@ -272,7 +495,7 @@ final class LibraryStore {
         encoder.outputFormatting = [.prettyPrinted, .sortedKeys, .withoutEscapingSlashes]
         do {
             let data = try encoder.encode(library)
-            try data.write(to: AppPaths.libraryURL, options: .atomic)
+            try data.write(to: url, options: .atomic)
         } catch {
             NSLog("LinkPlay: failed to save library.json: \(error)")
         }
@@ -290,23 +513,19 @@ final class LibraryStore {
     }
 
     func track(with id: UUID) -> Track? {
-        library.tracks.first { $0.id == id }
+        guard let index = trackIndex(for: id) else { return nil }
+        return library.tracks[index]
     }
 
+    /// Tracks in the current view, built once per library/playlist/search change.
     var tracksInCurrentView: [Track] {
-        let base: [Track]
-        if let playlist = selectedPlaylist {
-            let map = Dictionary(uniqueKeysWithValues: library.tracks.map { ($0.id, $0) })
-            base = playlist.trackIDs.compactMap { map[$0] }
-        } else {
-            base = library.tracks.sorted { $0.addedAt > $1.addedAt }
-        }
-        let query = searchText.trimmed
-        guard !query.isEmpty else { return base }
-        return base.filter {
-            $0.displayTitle.localizedCaseInsensitiveContains(query) ||
-            $0.artist.localizedCaseInsensitiveContains(query)
-        }
+        trackListView.tracks
+    }
+
+    /// Drops selected IDs that are no longer visible in the current view.
+    func pruneSelectionToVisible() {
+        guard !selectedTrackIDs.isEmpty || selectionAnchorID != nil else { return }
+        pruneSelection(keeping: trackListView.idSet)
     }
 
     /// Playlists in library order.
@@ -377,6 +596,7 @@ final class LibraryStore {
         case .track(let extracted):
             let (track, isNew) = addExtractedTrack(extracted)
             save()
+            flushPendingSave()
             showToast(isNew ? "Добавлено: \(track.displayTitle)" : "Этот трек уже есть в библиотеке")
             presentPlaylistPicker(for: [track.id])
         case .playlist(let name, let items, _):
@@ -391,6 +611,7 @@ final class LibraryStore {
                 if seen.insert(track.id).inserted { ids.append(track.id) }
             }
             save()
+            flushPendingSave()
             showToast("Треки из «\(name)»: \(ids.count) \(tracksWord(ids.count))")
             if suppressPlaylistPrompt {
                 // Headless tests keep the old behaviour: create the playlist right away.
@@ -523,6 +744,7 @@ final class LibraryStore {
         let config = try ConfigTransfer.decode(data)
         let result = applyConfigs([config])
         save()
+        flushPendingSave()
 
         let autoPlaylists = config.kind == .library || config.kind == .playlist
         let skippedText = result.skipped > 0 ? ", пропущено битых ссылок: \(result.skipped)" : ""
@@ -587,6 +809,7 @@ final class LibraryStore {
             }
         }
         save()
+        flushPendingSave()
 
         let hadAutoPlaylists = result.configsWithAutoPlaylists > 0
         let folderName = directoryDisplayName(directory)
@@ -763,8 +986,10 @@ final class LibraryStore {
 
     @discardableResult
     private func addExtractedTrack(_ e: ExtractedTrack) -> (track: Track, isNew: Bool) {
+        ensureTrackIndices()
         let linkKey = LibraryStore.canonicalLinkKey(e.sourceURL)
-        if let index = library.tracks.firstIndex(where: { LibraryStore.canonicalLinkKey($0.sourceURL) == linkKey }) {
+        if let index = trackIndexByLink[linkKey], library.tracks.indices.contains(index),
+           LibraryStore.canonicalLinkKey(library.tracks[index].sourceURL) == linkKey {
             // Refresh missing metadata for an already known link.
             var existing = library.tracks[index]
             if existing.title.trimmed.isEmpty || existing.title == "Без названия", !e.title.trimmed.isEmpty {
@@ -781,6 +1006,12 @@ final class LibraryStore {
                 existing.sourceURL = e.sourceURL
             }
             library.tracks[index] = existing
+            let newKey = LibraryStore.canonicalLinkKey(existing.sourceURL)
+            if newKey != linkKey {
+                if trackIndexByLink[linkKey] == index { trackIndexByLink.removeValue(forKey: linkKey) }
+                trackIndexByLink[newKey] = index
+            }
+            searchKeysByID[existing.id] = LibraryStore.searchKey(for: existing)
             return (existing, false)
         }
         let track = Track(
@@ -797,6 +1028,10 @@ final class LibraryStore {
             ArtworkStore.shared.saveEmbedded(data: artworkData, for: track.id)
         }
         library.tracks.append(track)
+        let index = library.tracks.count - 1
+        trackIndexByID[track.id] = index
+        trackIndexByLink[linkKey] = index
+        searchKeysByID[track.id] = LibraryStore.searchKey(for: track)
         return (track, true)
     }
 
@@ -860,7 +1095,8 @@ final class LibraryStore {
     /// Applies the "add to playlist" picker: adds tracks to every selected existing playlist
     /// and, when a name was entered, also creates a new playlist from it in the same step.
     func applyPlaylistPicker(trackIDs: [UUID], toPlaylistIDs playlistIDs: Set<UUID>, newPlaylistName: String) {
-        let valid = Set(trackIDs).intersection(Set(library.tracks.map(\.id)))
+        ensureTrackIndices()
+        let valid = Set(trackIDs.filter { trackIndexByID[$0] != nil })
         guard !valid.isEmpty else { return }
 
         let orderedIDs = trackIDs.filter { valid.contains($0) }
@@ -918,20 +1154,22 @@ final class LibraryStore {
     // MARK: - Track editing
 
     func presentTrackEditor(for trackID: UUID) {
-        guard library.tracks.contains(where: { $0.id == trackID }) else { return }
+        guard trackIndex(for: trackID) != nil else { return }
         pendingTrackEdit = TrackEditPrompt(trackID: trackID)
     }
 
     /// Saves a manual title/artist edit. Returns the updated track when something changed.
     @discardableResult
     func updateTrackMetadata(trackID: UUID, title: String, artist: String) -> Track? {
-        guard let i = library.tracks.firstIndex(where: { $0.id == trackID }) else { return nil }
+        guard let i = trackIndex(for: trackID) else { return nil }
+        var updated = library.tracks[i]
         let newTitle = title.trimmed
         let newArtist = artist.trimmed
-        guard library.tracks[i].title != newTitle || library.tracks[i].artist != newArtist else { return nil }
-        library.tracks[i].title = newTitle
-        library.tracks[i].artist = newArtist
-        let updated = library.tracks[i]
+        guard updated.title != newTitle || updated.artist != newArtist else { return nil }
+        updated.title = newTitle
+        updated.artist = newArtist
+        library.tracks[i] = updated
+        searchKeysByID[trackID] = LibraryStore.searchKey(for: updated)
         save()
         showToast("Трек обновлён")
         return updated
@@ -1009,10 +1247,10 @@ final class LibraryStore {
 
     func addTracks(_ trackIDs: [UUID], to playlistID: UUID) {
         guard let i = library.playlists.firstIndex(where: { $0.id == playlistID }) else { return }
-        let valid = Set(library.tracks.map { $0.id })
+        ensureTrackIndices()
         var seen = Set(library.playlists[i].trackIDs)
         var toAdd: [UUID] = []
-        for id in trackIDs where valid.contains(id) && !seen.contains(id) {
+        for id in trackIDs where trackIndexByID[id] != nil && !seen.contains(id) {
             seen.insert(id)
             toAdd.append(id)
         }
@@ -1074,7 +1312,7 @@ final class LibraryStore {
     /// Removes a local track whose file no longer exists and explains why in a toast.
     @discardableResult
     func removeBrokenLocalTrack(_ trackID: UUID) -> Bool {
-        guard let track = library.tracks.first(where: { $0.id == trackID }) else { return false }
+        guard let track = track(with: trackID) else { return false }
         removeFromLibrary([trackID])
         save()
         showToast("Файл не найден — «\(track.displayTitle)» удалён из библиотеки", error: true)
@@ -1088,6 +1326,7 @@ final class LibraryStore {
         }
         selectedTrackIDs.subtract(trackIDs)
         if let anchor = selectionAnchorID, trackIDs.contains(anchor) { selectionAnchorID = nil }
+        rebuildTrackIndices()
     }
 
     // MARK: - Toast
