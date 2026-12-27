@@ -136,7 +136,9 @@ struct TopBar: View {
     }
 
     /// Opens Finder's standard open panel so a file or folder path can be chosen without
-    /// typing it. Selected paths are appended to the link field (one per line).
+    /// typing it. The field always holds only the most recent input: choosing paths in the
+    /// panel replaces whatever was pasted or typed before instead of merging with it, so a
+    /// previous link never stacks on top of the new one in the single-line field.
     private func choosePath() {
         let panel = NSOpenPanel()
         panel.title = "Выберите файл или папку"
@@ -149,11 +151,7 @@ struct TopBar: View {
         guard panel.runModal() == .OK else { return }
         let selected = panel.urls.map(\.path).filter { !$0.isEmpty }
         guard !selected.isEmpty else { return }
-        var items = LibraryStore.linkInputItems(from: store.linkInput)
-        for path in selected where !items.contains(path) {
-            items.append(path)
-        }
-        store.linkInput = items.joined(separator: "\n")
+        store.linkInput = selected.joined(separator: "\n")
         store.linkFocusRequest = UUID()
     }
 }

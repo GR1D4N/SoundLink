@@ -67,6 +67,125 @@ struct PlaylistDropMarker: NSViewRepresentable {
     }
 }
 
+/// Tracks the playlist drag started by a sidebar row. While it is active the window-wide
+/// track/file drop target stays silent (no highlight frame) and the reorder drop layer
+/// claims the drag instead, so reordering playlists shows neither the drop frame nor the
+/// "+" copy badge and never re-renders the glass overlays mid-drag.
+@MainActor
+final class PlaylistDragSession {
+    static let shared = PlaylistDragSession()
+
+    private(set) var isPlaylistDragActive = false
+    private var endMonitor: Any?
+
+    func begin() {
+        isPlaylistDragActive = true
+        installEndMonitorIfNeeded()
+    }
+
+    func end() {
+        isPlaylistDragActive = false
+        if let endMonitor {
+            NSEvent.removeMonitor(endMonitor)
+            self.endMonitor = nil
+        }
+    }
+
+    /// A drag session always ends with a mouse-up (drop or cancel); clearing the flag one
+    /// runloop turn later lets `performDragOperation` run first.
+    private func installEndMonitorIfNeeded() {
+        guard endMonitor == nil else { return }
+        endMonitor = NSEvent.addLocalMonitorForEvents(matching: [.leftMouseUp, .rightMouseUp]) { [weak self] event in
+            DispatchQueue.main.async {
+                MainActor.assumeIsolated { self?.end() }
+            }
+            return event
+        }
+    }
+}
+
+/// Transparent window-wide layer that becomes the AppKit drag destination for internal
+/// playlist drags. Because it registers only the playlist UTI and proposes `.move`, the
+/// system shows no "+" copy badge, the SwiftUI window-wide target never highlights, and
+/// the drop resolves to the playlist row under the pointer via `PlaylistDropRegistry`.
+final class PlaylistReorderDropView: NSView {
+    /// Called on drop with the dragged playlist's id; returns whether the drag was handled.
+    var onPerformDrop: (@MainActor (UUID) -> Bool)?
+
+    private static let pasteboardType = NSPasteboard.PasteboardType(DragPayload.playlistType.identifier)
+
+    override init(frame frameRect: NSRect) {
+        super.init(frame: frameRect)
+        registerForDraggedTypes([Self.pasteboardType])
+    }
+
+    required init?(coder: NSCoder) {
+        super.init(coder: coder)
+        registerForDraggedTypes([Self.pasteboardType])
+    }
+
+    /// Only claim the hit-test chain while a playlist drag is in flight so ordinary
+    /// clicks, hovers and track/Finder drags pass straight through to the SwiftUI
+    /// content underneath.
+    override func hitTest(_ point: NSPoint) -> NSView? {
+        guard NSApp.currentEvent?.type == .leftMouseDragged else { return nil }
+        return PlaylistDragSession.shared.isPlaylistDragActive ? self : nil
+    }
+
+    override func draggingEntered(_ sender: NSDraggingInfo) -> NSDragOperation { .move }
+    override func draggingUpdated(_ sender: NSDraggingInfo) -> NSDragOperation { .move }
+    override func prepareForDragOperation(_ sender: NSDraggingInfo) -> Bool { true }
+
+    override func performDragOperation(_ sender: NSDraggingInfo) -> Bool {
+        // The playlist id travels as a lazy data representation on the drag pasteboard;
+        // for an in-process drag a synchronous read resolves it. Fall back to enumerating
+        // the dragging items' providers if the pasteboard hands over nothing.
+        if let data = sender.draggingPasteboard.data(forType: Self.pasteboardType),
+           let text = String(data: data, encoding: .utf8),
+           let draggedID = DragPayload.parsePlaylistID(from: text) {
+            return onPerformDrop?(draggedID) ?? false
+        }
+        var draggedID: UUID?
+        sender.enumerateDraggingItems(options: [], for: self, classes: [NSPasteboardItem.self], searchOptions: [:]) { item, _, stop in
+            guard let pasteboardItem = item.item as? NSPasteboardItem else { return }
+            guard let data = pasteboardItem.data(forType: Self.pasteboardType),
+                  let text = String(data: data, encoding: .utf8),
+                  let id = DragPayload.parsePlaylistID(from: text) else { return }
+            draggedID = id
+            stop.pointee = true
+        }
+        guard let draggedID else { return false }
+        return onPerformDrop?(draggedID) ?? false
+    }
+
+    override func concludeDragOperation(_ sender: NSDraggingInfo?) {
+        PlaylistDragSession.shared.end()
+    }
+
+    override func draggingEnded(_ sender: NSDraggingInfo) {
+        PlaylistDragSession.shared.end()
+    }
+}
+
+struct PlaylistReorderDropLayer: NSViewRepresentable {
+    let store: LibraryStore
+
+    func makeNSView(context: Context) -> PlaylistReorderDropView {
+        let view = PlaylistReorderDropView()
+        let store = self.store
+        view.onPerformDrop = { draggedID in
+            guard let targetID = PlaylistDropRegistry.shared.playlist(atScreenPoint: NSEvent.mouseLocation) else {
+                return false
+            }
+            store.movePlaylist(draggedID, to: targetID)
+            return true
+        }
+        return view
+    }
+
+    func updateNSView(_ nsView: PlaylistReorderDropView, context: Context) {}
+}
+
 enum DropHandler {
     @MainActor
     static func addDroppedTracks(from providers: [NSItemProvider], to playlistID: UUID, store: LibraryStore) -> Bool {
@@ -378,7 +497,8 @@ struct PlaylistSidebarRow: View {
         .onHover { hovering = $0 }
         .background(PlaylistDropMarker(playlistID: playlist.id))
         .onDrag {
-            DragPayload.playlistItemProvider(id: playlist.id)
+            PlaylistDragSession.shared.begin()
+            return DragPayload.playlistItemProvider(id: playlist.id)
         }
         .contextMenu {
             Button {

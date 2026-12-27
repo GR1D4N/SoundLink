@@ -73,10 +73,20 @@ struct RootView: View {
                     .transition(.move(edge: .top).combined(with: .opacity))
                     .zIndex(10)
             }
+
+            // Frontmost AppKit layer that claims playlist drags for sidebar reordering
+            // before the window-wide track/file target below can highlight or propose copy.
+            PlaylistReorderDropLayer(store: store)
         }
         .animation(.spring(response: 0.34, dampingFraction: 0.86), value: store.toast)
         .animation(.easeOut(duration: 0.15), value: isDropTargeted)
-        .onDrop(of: [DragPayload.trackType, UTType.fileURL, .data], isTargeted: $isDropTargeted) { providers in
+        .onDrop(of: [DragPayload.trackType, UTType.fileURL, .data], isTargeted: Binding(
+            get: { isDropTargeted },
+            set: { newValue in
+                // Never highlight for playlist reorder drags; the reorder layer handles them.
+                isDropTargeted = newValue && !PlaylistDragSession.shared.isPlaylistDragActive
+            }
+        )) { providers in
             handleDrop(providers)
         }
         .onChange(of: player.errorMessage) { _, newValue in
