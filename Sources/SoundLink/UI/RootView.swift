@@ -7,7 +7,6 @@ struct RootView: View {
     @Environment(AudioPlayer.self) private var player
     @State private var didRunDevHooks = false
     @State private var isDropTargeted = false
-    @State private var playlistRowFrames: [UUID: CGRect] = [:]
 
     var body: some View {
         @Bindable var store = store
@@ -75,13 +74,9 @@ struct RootView: View {
                     .zIndex(10)
             }
         }
-        .coordinateSpace(name: "root")
-        .onPreferenceChange(PlaylistRowFrameKey.self) { frames in
-            playlistRowFrames = frames
-        }
         .animation(.spring(response: 0.34, dampingFraction: 0.86), value: store.toast)
         .animation(.easeOut(duration: 0.15), value: isDropTargeted)
-        .onDrop(of: [UTType.fileURL, DragPayload.trackType], isTargeted: $isDropTargeted) { providers in
+        .onDrop(of: [DragPayload.trackType, UTType.fileURL, .data], isTargeted: $isDropTargeted) { providers in
             handleDrop(providers)
         }
         .onChange(of: player.errorMessage) { _, newValue in
@@ -90,10 +85,14 @@ struct RootView: View {
             player.errorMessage = nil
         }
         .preferredColorScheme(.dark)
-        .onAppear {
+        .allowsHitTesting(store.isLibraryLoaded)
+        .onAppear { [weak player] in
             let currentStore = store
-            player.onBrokenLocalTrack = { [weak currentStore] track in
+            player?.onBrokenLocalTrack = { [weak currentStore] track in
                 _ = currentStore?.removeBrokenLocalTrack(track.id)
+            }
+            store.onTracksRemoved = { [weak player] ids in
+                player?.forgetCachedStreamURLs(for: ids)
             }
             runDevHooksIfNeeded()
         }
@@ -107,31 +106,26 @@ struct RootView: View {
 
     @MainActor
     private func handleDrop(_ providers: [NSItemProvider]) -> Bool {
+        guard !providers.isEmpty else { return false }
+        if providers.contains(where: { $0.hasItemConformingToTypeIdentifier(DragPayload.playlistType.identifier) }) {
+            if let targetID = PlaylistDropRegistry.shared.playlist(atScreenPoint: NSEvent.mouseLocation) {
+                return DropHandler.movePlaylist(from: providers, to: targetID, store: store)
+            }
+            return false
+        }
         if providers.contains(where: { $0.hasItemConformingToTypeIdentifier(DragPayload.trackType.identifier) }) {
-            if let point = currentDropPoint(),
-               let playlistID = playlistRowFrames.first(where: { $0.value.contains(point) })?.key {
+            if let playlistID = PlaylistDropRegistry.shared.playlist(atScreenPoint: NSEvent.mouseLocation) {
                 return DropHandler.addDroppedTracks(from: providers, to: playlistID, store: store)
             }
             return DropHandler.addDroppedTracksToDestination(from: providers, store: store)
         }
-        guard providers.contains(where: { $0.hasItemConformingToTypeIdentifier(UTType.fileURL.identifier) }) else {
-            return false
-        }
+        // Finder may expose dragged files under their content type (`public.mp3`,
+        // `public.plain-text`, ...), not only `public.file-url`, so let the loader inspect
+        // every provider type and extract whatever file URL it carries.
         FileDropLoader.loadURLs(from: providers) { urls in
             _ = store.acceptDroppedFileURLs(urls)
         }
         return true
-    }
-
-    /// Pointer position at drop time, converted to the top-left SwiftUI root space.
-    @MainActor
-    private func currentDropPoint() -> CGPoint? {
-        guard let window = NSApp.keyWindow ?? NSApp.mainWindow ?? NSApp.windows.first(where: { $0.isVisible }),
-              let view = window.contentView else { return nil }
-        let windowPoint = window.convertPoint(fromScreen: NSEvent.mouseLocation)
-        let contentPoint = view.convert(windowPoint, from: nil)
-        let y = view.isFlipped ? contentPoint.y : view.bounds.height - contentPoint.y
-        return CGPoint(x: contentPoint.x, y: y)
     }
 
     // MARK: - Dev hooks (inactive unless env vars are set; used for headless smoke tests)
@@ -159,6 +153,7 @@ struct RootView: View {
         store.suppressPlaylistPrompt = env["LINKPLAY_NO_PROMPT"] == "1"
 
         Task { [store, player] in
+            await store.waitUntilLoaded()
             for link in testLinks {
                 await store.importLink(link)
             }
@@ -295,12 +290,11 @@ struct RootView: View {
                           let playlist = store.library.playlists.first(where: { $0.name == String(spec.dropFirst(9)) }) {
                     request = .playlists([playlist.id])
                 } else if spec == "selection" {
-                    let ids = store.tracksInCurrentView.map(\.id).filter { store.selectedTrackIDs.contains($0) }
-                    request = .tracks(ids)
+                    request = .tracks(store.orderedSelectedTrackIDs())
                 } else {
                     request = nil
                 }
-                if let request, let data = store.exportConfigData(for: request) {
+                if let request, let data = await store.exportConfigData(for: request) {
                     try? data.write(to: URL(fileURLWithPath: configPath))
                 }
             }

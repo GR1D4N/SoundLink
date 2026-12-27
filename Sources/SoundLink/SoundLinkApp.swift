@@ -2,13 +2,13 @@ import SwiftUI
 import AppKit
 
 @main
-struct LinkPlayApp: App {
+struct SoundLinkApp: App {
     @NSApplicationDelegateAdaptor(AppDelegate.self) private var appDelegate
     @State private var store = LibraryStore()
     @State private var player = AudioPlayer()
 
     var body: some Scene {
-        Window("LinkPlay", id: "main") {
+        Window("SoundLink", id: "main") {
             RootView()
                 .environment(store)
                 .environment(player)

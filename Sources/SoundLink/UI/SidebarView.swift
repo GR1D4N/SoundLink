@@ -2,12 +2,68 @@ import SwiftUI
 import AppKit
 import UniformTypeIdentifiers
 
-/// Reports playlist sidebar rows in the root coordinate space so a window-wide track drop
-/// can tell when the pointer is over a specific playlist row.
-struct PlaylistRowFrameKey: PreferenceKey {
-    static var defaultValue: [UUID: CGRect] = [:]
-    static func reduce(value: inout [UUID: CGRect], nextValue: () -> [UUID: CGRect]) {
-        value.merge(nextValue()) { _, new in new }
+/// Tracks the actual on-screen frames of playlist rows without propagating layout
+/// preferences through SwiftUI. A window-wide track drop asks which playlist row (if any)
+/// is under the pointer; hidden/scrolled-out rows are ignored via `visibleRect`.
+@MainActor
+final class PlaylistDropRegistry {
+    static let shared = PlaylistDropRegistry()
+
+    private let views = NSHashTable<PlaylistDropMarkerView>.weakObjects()
+
+    func register(_ view: PlaylistDropMarkerView) {
+        views.add(view)
+    }
+
+    func unregister(_ view: PlaylistDropMarkerView) {
+        views.remove(view)
+    }
+
+    func playlist(atScreenPoint point: NSPoint) -> UUID? {
+        for view in views.allObjects {
+            guard let window = view.window, let playlistID = view.playlistID else { continue }
+            let inWindow = window.convertPoint(fromScreen: point)
+            let local = view.convert(inWindow, from: nil)
+            guard view.bounds.contains(local), view.visibleRect.contains(local) else { continue }
+            return playlistID
+        }
+        return nil
+    }
+}
+
+final class PlaylistDropMarkerView: NSView {
+    var playlistID: UUID?
+
+    override func hitTest(_ point: NSPoint) -> NSView? { nil }
+
+    override func viewDidMoveToWindow() {
+        super.viewDidMoveToWindow()
+        let registry = PlaylistDropRegistry.shared
+        if window == nil {
+            registry.unregister(self)
+        } else {
+            registry.register(self)
+        }
+    }
+}
+
+/// Invisible, non-hit-testable marker placed behind a playlist row so drops can be mapped
+/// to the exact playlist under the pointer without per-row GeometryReader preferences.
+struct PlaylistDropMarker: NSViewRepresentable {
+    let playlistID: UUID
+
+    func makeNSView(context: Context) -> PlaylistDropMarkerView {
+        let view = PlaylistDropMarkerView()
+        view.playlistID = playlistID
+        return view
+    }
+
+    func updateNSView(_ nsView: PlaylistDropMarkerView, context: Context) {
+        nsView.playlistID = playlistID
+    }
+
+    static func dismantleNSView(_ nsView: PlaylistDropMarkerView, coordinator: ()) {
+        PlaylistDropRegistry.shared.unregister(nsView)
     }
 }
 
@@ -31,6 +87,22 @@ enum DropHandler {
                 store.presentPlaylistPicker(for: ids)
             }
         }
+    }
+
+    @MainActor
+    static func movePlaylist(from providers: [NSItemProvider], to targetID: UUID, store: LibraryStore) -> Bool {
+        guard let provider = providers.first(where: {
+            $0.hasItemConformingToTypeIdentifier(DragPayload.playlistType.identifier)
+        }) else { return false }
+        provider.loadDataRepresentation(forTypeIdentifier: DragPayload.playlistType.identifier) { data, _ in
+            guard let data,
+                  let text = String(data: data, encoding: .utf8),
+                  let draggedID = DragPayload.parsePlaylistID(from: text) else { return }
+            Task { @MainActor in
+                store.movePlaylist(draggedID, to: targetID)
+            }
+        }
+        return true
     }
 
     @MainActor
@@ -173,7 +245,7 @@ struct SidebarView: View {
             .buttonStyle(.plain)
             .focusEffectDisabled()
             .fixedSize(horizontal: true, vertical: false)
-            .help("Экспортировать выбранные плейлисты в один конфиг .lp")
+            .help("Экспортировать выбранные плейлисты в один конфиг .link")
 
             Button {
                 store.clearPlaylistSelection()
@@ -274,55 +346,40 @@ struct PlaylistSidebarRow: View {
     }
 
     var body: some View {
-        Button {
-            let shift = NSEvent.modifierFlags.contains(.shift)
-            if shift {
-                // Shift-click is pointwise (toggle only this playlist), so leave the open
-                // playlist alone and make sure Esc reaches the window key monitor.
-                NSApp.keyWindow?.makeFirstResponder(nil)
-            }
-            store.handlePlaylistClick(playlist.id, toggleSelection: shift)
-        } label: {
-            HStack(spacing: 9) {
-                Image(systemName: isBulkSelected ? "checkmark.circle.fill" : "music.note.list")
-                    .font(.system(size: 12, weight: .semibold))
-                    .foregroundStyle(isBulkSelected || isSelected ? Theme.accent : Theme.textSecondary)
-                    .frame(width: 16)
-                Text(playlist.name)
-                    .font(.system(size: 13, weight: isSelected || isBulkSelected ? .semibold : .medium))
-                    .foregroundStyle(isSelected ? Theme.text : Theme.textSecondary)
-                    .lineLimit(1)
-                Spacer(minLength: 4)
-                Text("\(playlist.trackIDs.count)")
-                    .font(.system(size: 11, weight: .medium))
-                    .monospacedDigit()
-                    .foregroundStyle(Theme.textTertiary)
-            }
-            .padding(.leading, 10)
-            .padding(.trailing, 10)
-            .frame(height: 36)
-            .background(
-                RoundedRectangle(cornerRadius: 11, style: .continuous)
-                    .fill(rowBackground)
-            )
-            .overlay(
-                RoundedRectangle(cornerRadius: 11, style: .continuous)
-                    .stroke(rowBorder, lineWidth: 0.8)
-            )
-            .contentShape(Rectangle())
+        HStack(spacing: 9) {
+            Image(systemName: isBulkSelected ? "checkmark.circle.fill" : "music.note.list")
+                .font(.system(size: 12, weight: .semibold))
+                .foregroundStyle(isBulkSelected || isSelected ? Theme.accent : Theme.textSecondary)
+                .frame(width: 16)
+            Text(playlist.name)
+                .font(.system(size: 13, weight: isSelected || isBulkSelected ? .semibold : .medium))
+                .foregroundStyle(isSelected ? Theme.text : Theme.textSecondary)
+                .lineLimit(1)
+            Spacer(minLength: 4)
+            Text("\(playlist.trackIDs.count)")
+                .font(.system(size: 11, weight: .medium))
+                .monospacedDigit()
+                .foregroundStyle(Theme.textTertiary)
         }
-        .buttonStyle(.plain)
-        .focusEffectDisabled()
-        .help("Shift-клик — выделить несколько плейлистов для экспорта")
-        .onHover { hovering = $0 }
+        .padding(.horizontal, 10)
+        .frame(height: 36)
         .background(
-            GeometryReader { proxy in
-                Color.clear.preference(
-                    key: PlaylistRowFrameKey.self,
-                    value: [playlist.id: proxy.frame(in: .named("root"))]
-                )
-            }
+            RoundedRectangle(cornerRadius: 11, style: .continuous)
+                .fill(rowBackground)
         )
+        .overlay(
+            RoundedRectangle(cornerRadius: 11, style: .continuous)
+                .stroke(rowBorder, lineWidth: 0.8)
+        )
+        .contentShape(Rectangle())
+        .onTapGesture {
+            handleClick()
+        }
+        .onHover { hovering = $0 }
+        .background(PlaylistDropMarker(playlistID: playlist.id))
+        .onDrag {
+            DragPayload.playlistItemProvider(id: playlist.id)
+        }
         .contextMenu {
             Button {
                 store.exportPlaylistToFile(playlist.id)
@@ -348,4 +405,15 @@ struct PlaylistSidebarRow: View {
             Text("Введите новое название")
         }
     }
+
+    private func handleClick() {
+        let shift = NSEvent.modifierFlags.contains(.shift)
+        if shift {
+            // Shift-click is pointwise (toggle only this playlist), so leave the open
+            // playlist alone and make sure Esc reaches the window key monitor.
+            NSApp.keyWindow?.makeFirstResponder(nil)
+        }
+        store.handlePlaylistClick(playlist.id, toggleSelection: shift)
+    }
+
 }

@@ -1,11 +1,11 @@
 #!/bin/bash
-# Builds LinkPlay and assembles a runnable .app bundle in dist/.
+# Builds SoundLink and assembles a runnable .app bundle in dist/.
 # Usage: Scripts/bundle.sh [debug|release]
 set -euo pipefail
 cd "$(dirname "$0")/.."
 
 CONFIG="${1:-release}"
-APP_NAME="LinkPlay"
+APP_NAME="SoundLink"
 swift build -c "$CONFIG"
 BIN_DIR="$(swift build -c "$CONFIG" --show-bin-path)"
 

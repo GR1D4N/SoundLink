@@ -41,6 +41,7 @@ final class AudioPlayer {
     @ObservationIgnored private var loadTask: Task<Void, Never>?
     @ObservationIgnored private var artworkTask: Task<Void, Never>?
     @ObservationIgnored private var urlCache: [UUID: (url: URL, expiry: Date)] = [:]
+    @ObservationIgnored private var lastURLCacheSweep = Date.distantPast
     @ObservationIgnored private var remoteTokens: [Any] = []
     @ObservationIgnored private var currentArtwork: NSImage?
     @ObservationIgnored private var didSetupRemote = false
@@ -215,7 +216,7 @@ final class AudioPlayer {
 
     // MARK: - Loading
 
-    private func loadCurrent(autoPlay: Bool, resumeAt: Double? = nil) {
+    private func loadCurrent(autoPlay: Bool, resumeAt: Double? = nil, preservePresentation: Bool = false) {
         // Skip broken local links (file deleted or moved), drop them from the library and
         // continue with the next playable queue item.
         while queue.indices.contains(queueIndex) {
@@ -233,21 +234,32 @@ final class AudioPlayer {
             return
         }
         let track = queue[queueIndex]
-        if currentTrack?.id != track.id {
+        let isSameTrack = currentTrack?.id == track.id
+        let keepPresentation = preservePresentation && isSameTrack
+        if !isSameTrack {
             streamRetryTrackID = nil
             streamRetryAttempts = 0
         }
 
         loadTask?.cancel()
-        artworkTask?.cancel()
+        let shouldLoadArtwork = !keepPresentation || currentArtwork == nil
+        if shouldLoadArtwork {
+            artworkTask?.cancel()
+        }
         let trackID = track.id
 
         currentTrack = track
         isLoading = true
         isPlaying = false
-        currentTime = 0
-        duration = track.duration ?? 0
-        currentArtwork = nil
+        if keepPresentation {
+            // Stream retries keep the current time/artwork on screen instead of flashing
+            // back to 0 / placeholder while the fresh URL resolves.
+            if let resumeAt { currentTime = resumeAt }
+        } else {
+            currentTime = 0
+            duration = track.duration ?? 0
+            currentArtwork = nil
+        }
         errorMessage = nil
         resumeAfterReload = resumeAt
         updateNowPlaying()
@@ -258,7 +270,7 @@ final class AudioPlayer {
                 let url = try await self.resolveURL(for: track)
                 try Task.checkCancellation()
                 guard self.currentTrack?.id == trackID else { return }
-                self.startPlayback(url: url, track: track, autoPlay: autoPlay)
+                self.startPlayback(url: url, track: track, autoPlay: autoPlay, reloadArtwork: shouldLoadArtwork)
                 // Watchdog: if the item never becomes ready, surface an error.
                 try? await Task.sleep(nanoseconds: 20_000_000_000)
                 guard !Task.isCancelled else { return }
@@ -287,15 +299,40 @@ final class AudioPlayer {
             let raw: String = track.streamURL ?? track.sourceURL
             if let url = URL(string: raw) { return url }
         }
-        if let cached = urlCache[track.id], cached.expiry > Date() {
-            return cached.url
+        let now = Date()
+        pruneExpiredURLCache(now: now)
+        if let cached = urlCache[track.id] {
+            if cached.expiry > now { return cached.url }
+            urlCache.removeValue(forKey: track.id)
         }
         let url = try await LinkExtractor.resolveStreamURL(for: track)
-        urlCache[track.id] = (url, Date().addingTimeInterval(25 * 60))
+        urlCache[track.id] = (url, now.addingTimeInterval(25 * 60))
         return url
     }
 
-    private func startPlayback(url: URL, track: Track, autoPlay: Bool) {
+    /// Drops expired entries periodically and bounds the cache for long sessions.
+    private func pruneExpiredURLCache(now: Date) {
+        if now.timeIntervalSince(lastURLCacheSweep) >= 30 {
+            lastURLCacheSweep = now
+            urlCache = urlCache.filter { $0.value.expiry > now }
+        }
+        if urlCache.count > 256 {
+            let overflow = urlCache.sorted { $0.value.expiry < $1.value.expiry }.prefix(urlCache.count - 256)
+            for entry in overflow {
+                urlCache.removeValue(forKey: entry.key)
+            }
+        }
+    }
+
+    /// Evicts cached signed stream URLs for tracks removed from the library.
+    func forgetCachedStreamURLs(for trackIDs: Set<UUID>) {
+        guard !trackIDs.isEmpty else { return }
+        for id in trackIDs {
+            urlCache.removeValue(forKey: id)
+        }
+    }
+
+    private func startPlayback(url: URL, track: Track, autoPlay: Bool, reloadArtwork: Bool) {
         let item = makePlayerItem(for: url)
         observeItem(item, trackID: track.id)
         didFinishCurrent = false
@@ -305,7 +342,9 @@ final class AudioPlayer {
             isPlaying = true
         }
         updateNowPlaying()
-        loadArtwork(for: track)
+        if reloadArtwork {
+            loadArtwork(for: track)
+        }
     }
 
     /// Builds an AVPlayerItem. Some CDNs (Google Video) require an Origin header; AVPlayer's own
@@ -380,7 +419,7 @@ final class AudioPlayer {
         let underlying = error ?? item?.error
         let info = PlaybackErrorDescriber.describe(error: underlying, item: item, track: failedTrack)
         NSLog(
-            "LinkPlay: playback error: %@ | status=%ld | underlying=%@",
+            "SoundLink: playback error: %@ | status=%ld | underlying=%@",
             info.message,
             item?.status.rawValue ?? -1,
             String(describing: underlying)
@@ -402,12 +441,12 @@ final class AudioPlayer {
                     urlCache.removeValue(forKey: trackID)
                     let resume = currentTime > 1.5 ? currentTime : nil
                     NSLog(
-                        "LinkPlay: refreshing stream URL for «%@» (attempt %d/%d)",
+                        "SoundLink: refreshing stream URL for «%@» (attempt %d/%d)",
                         failedTrack.displayTitle,
                         streamRetryAttempts,
                         maxAttempts
                     )
-                    loadCurrent(autoPlay: true, resumeAt: resume)
+                    loadCurrent(autoPlay: true, resumeAt: resume, preservePresentation: true)
                     return
                 }
             }
@@ -422,9 +461,9 @@ final class AudioPlayer {
         let failedTrack = currentTrack
         let underlying = error ?? player.currentItem?.error
         if let underlying {
-            NSLog("LinkPlay: playback failed: %@ | underlying: %@", message, String(describing: underlying))
+            NSLog("SoundLink: playback failed: %@ | underlying: %@", message, String(describing: underlying))
         } else {
-            NSLog("LinkPlay: playback failed: %@", message)
+            NSLog("SoundLink: playback failed: %@", message)
         }
         // Drop the failed item so its late notifications/ticks cannot leak into the next load.
         player.replaceCurrentItem(with: nil)

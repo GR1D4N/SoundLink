@@ -137,8 +137,7 @@ struct ContentView: View {
             .glassCapsule(tint: Theme.accentTint)
 
             Button {
-                let selected = store.selectedTrackIDs
-                let ids = tracks.map(\.id).filter { selected.contains($0) }
+                let ids = store.orderedSelectedTrackIDs()
                 promptCameFromSelection = true
                 store.presentPlaylistPicker(for: ids)
             } label: {
@@ -149,14 +148,13 @@ struct ContentView: View {
             .help("Добавить выбранные треки в плейлист")
 
             Button {
-                let ids = tracks.map(\.id).filter { store.selectedTrackIDs.contains($0) }
-                store.exportTracksToFile(ids)
+                store.exportTracksToFile(store.orderedSelectedTrackIDs())
             } label: {
                 selectionActionLabel(icon: "square.and.arrow.up", title: "Поделиться", tint: Theme.text)
             }
             .buttonStyle(.plain)
             .focusEffectDisabled()
-            .help("Экспортировать выбранные треки в .lp-файл")
+            .help("Экспортировать выбранные треки в .link-файл")
 
             Button {
                 deleteSelected()

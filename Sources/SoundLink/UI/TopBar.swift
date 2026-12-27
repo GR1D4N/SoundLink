@@ -1,4 +1,5 @@
 import SwiftUI
+import AppKit
 
 struct TopBar: View {
     @Environment(LibraryStore.self) private var store
@@ -15,7 +16,7 @@ struct TopBar: View {
             WindowDragArea()
 
             HStack(spacing: 12) {
-                Text("LinkPlay")
+                Text("SoundLink")
                     .font(.system(size: 17, weight: .bold, design: .rounded))
                     .foregroundStyle(Theme.text)
                     .padding(.leading, 66)
@@ -24,9 +25,17 @@ struct TopBar: View {
                 GlassGroup(spacing: 10) {
                     HStack(spacing: 10) {
                         HStack(spacing: 8) {
-                            Image(systemName: "link")
-                                .font(.system(size: 12, weight: .semibold))
-                                .foregroundStyle(Theme.textTertiary)
+                            Button(action: choosePath) {
+                                Image(systemName: "link")
+                                    .font(.system(size: 12, weight: .semibold))
+                                    .foregroundStyle(Theme.textTertiary)
+                                    .frame(width: 24, height: 28)
+                                    .contentShape(Rectangle())
+                            }
+                            .buttonStyle(.plain)
+                            .focusEffectDisabled()
+                            .help("Выбрать файл или папку")
+                            .accessibilityLabel("Выбрать файл или папку")
                             TextField("Ссылка, путь к файлу или папке…", text: $store.linkInput)
                                 .textFieldStyle(.plain)
                                 .font(.system(size: 13))
@@ -124,5 +133,27 @@ struct TopBar: View {
                 await store.importLink(item)
             }
         }
+    }
+
+    /// Opens Finder's standard open panel so a file or folder path can be chosen without
+    /// typing it. Selected paths are appended to the link field (one per line).
+    private func choosePath() {
+        let panel = NSOpenPanel()
+        panel.title = "Выберите файл или папку"
+        panel.message = "Можно выбрать один или несколько файлов и папок"
+        panel.prompt = "Выбрать"
+        panel.canChooseFiles = true
+        panel.canChooseDirectories = true
+        panel.allowsMultipleSelection = true
+        panel.canCreateDirectories = false
+        guard panel.runModal() == .OK else { return }
+        let selected = panel.urls.map(\.path).filter { !$0.isEmpty }
+        guard !selected.isEmpty else { return }
+        var items = LibraryStore.linkInputItems(from: store.linkInput)
+        for path in selected where !items.contains(path) {
+            items.append(path)
+        }
+        store.linkInput = items.joined(separator: "\n")
+        store.linkFocusRequest = UUID()
     }
 }

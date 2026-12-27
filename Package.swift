@@ -2,17 +2,17 @@
 import PackageDescription
 
 let package = Package(
-    name: "LinkPlay",
+    name: "SoundLink",
     platforms: [
         .macOS(.v15)
     ],
     products: [
-        .executable(name: "LinkPlay", targets: ["LinkPlay"])
+        .executable(name: "SoundLink", targets: ["SoundLink"])
     ],
     targets: [
         .executableTarget(
-            name: "LinkPlay",
-            path: "Sources/LinkPlay"
+            name: "SoundLink",
+            path: "Sources/SoundLink"
         )
     ],
     swiftLanguageModes: [.v5]

@@ -57,8 +57,12 @@ final class LibraryStore {
     }
     private(set) var isAdding: Bool = false
     private(set) var toast: Toast?
+    /// False until the background initial `library.json` load has been applied.
+    private(set) var isLibraryLoaded: Bool = false
     /// Tracks currently checked via their numbers in the content list.
-    var selectedTrackIDs: Set<UUID> = []
+    var selectedTrackIDs: Set<UUID> = [] {
+        didSet { selectionRevision &+= 1 }
+    }
     private(set) var selectionAnchorID: UUID?
     /// Playlists checked with Shift-click in the sidebar for one batch export. Independent
     /// of `selectedPlaylistID` (the playlist currently open in the content view).
@@ -77,8 +81,14 @@ final class LibraryStore {
     @ObservationIgnored private var searchDebounceTask: Task<Void, Never>?
     @ObservationIgnored private var saveDebounceTask: Task<Void, Never>?
     @ObservationIgnored private var needsSave = false
-    @ObservationIgnored private let saveQueue = DispatchQueue(label: "com.linkplay.library-save", qos: .utility)
+    @ObservationIgnored private let saveQueue = DispatchQueue(label: "com.soundlink.library-save", qos: .utility)
     @ObservationIgnored private var terminationObserver: NSObjectProtocol?
+    @ObservationIgnored private var loadTask: Task<Void, Never>?
+    @ObservationIgnored private var selectionRevision: Int = 0
+    @ObservationIgnored private var cachedSelectedOrder: (viewRevision: Int, selectionRevision: Int, ids: [UUID])?
+    /// Called with track IDs removed from the library so caches (e.g. the player's resolved
+    /// stream URL cache) can evict them immediately.
+    @ObservationIgnored var onTracksRemoved: ((Set<UUID>) -> Void)?
 
     // O(1) indices into `library.tracks`, kept in sync on every mutation.
     @ObservationIgnored private var trackIndexByID: [UUID: Int] = [:]
@@ -110,7 +120,7 @@ final class LibraryStore {
         // even before the first VK link is added.
         _ = VKMusic.shared
         self.library = Library()
-        load()
+        startLoadingLibrary()
         terminationObserver = NotificationCenter.default.addObserver(
             forName: NSApplication.willTerminateNotification,
             object: nil,
@@ -265,8 +275,58 @@ final class LibraryStore {
         return f
     }()
 
-    private func load() {
-        guard let data = try? Data(contentsOf: AppPaths.libraryURL) else { return }
+    private func startLoadingLibrary() {
+        let url = AppPaths.libraryURL
+        loadTask = Task { @MainActor [weak self] in
+            let loaded = await Task.detached(priority: .userInitiated) {
+                LibraryStore.loadLibraryFromDisk(at: url)
+            }.value
+            guard let self else { return }
+            self.finishLoadingLibrary(loaded)
+        }
+    }
+
+    /// Waits until the background initial load has been applied to the main actor state.
+    func waitUntilLoaded() async {
+        while !isLibraryLoaded {
+            guard let task = loadTask else { break }
+            await task.value
+        }
+    }
+
+    private func finishLoadingLibrary(_ loaded: LoadedLibrary) {
+        loadTask = nil
+        guard loaded.didLoad else {
+            isLibraryLoaded = true
+            return
+        }
+        library = loaded.library
+        rebuildTrackIndices()
+        isLibraryLoaded = true
+        pruneArtworkCache()
+        if loaded.changed || loaded.hadNestedPlaylists { save() }
+        if loaded.missingLocal > 0 {
+            if loaded.missingLocal == 1 {
+                showToast("Файл не найден — трек удалён из библиотеки", error: true)
+            } else {
+                showToast("Файлы не найдены — удалено треков: \(loaded.missingLocal)", error: true)
+            }
+        }
+    }
+
+    private struct LoadedLibrary: Sendable {
+        let library: Library
+        let changed: Bool
+        let missingLocal: Int
+        let hadNestedPlaylists: Bool
+        let didLoad: Bool
+    }
+
+    /// Reads, decodes and repairs `library.json` off the main actor.
+    nonisolated private static func loadLibraryFromDisk(at url: URL) -> LoadedLibrary {
+        guard let data = try? Data(contentsOf: url) else {
+            return LoadedLibrary(library: Library(), changed: false, missingLocal: 0, hadNestedPlaylists: false, didLoad: false)
+        }
         let decoder = JSONDecoder()
         decoder.dateDecodingStrategy = .custom { decoder in
             let container = try decoder.singleValueContainer()
@@ -279,28 +339,27 @@ final class LibraryStore {
         do {
             // Old versions stored nested playlists via `parentID`; decoding ignores that key now.
             let hadNestedPlaylists = data.range(of: Data("\"parentID\"".utf8)) != nil
-            library = try decoder.decode(Library.self, from: data)
-            let result = sanitize()
-            if result.changed || hadNestedPlaylists { save() }
-            if result.missingLocal > 0 {
-                if result.missingLocal == 1 {
-                    showToast("Файл не найден — трек удалён из библиотеки", error: true)
-                } else {
-                    showToast("Файлы не найдены — удалено треков: \(result.missingLocal)", error: true)
-                }
-            }
+            let decoded = try decoder.decode(Library.self, from: data)
+            let result = sanitizedLibrary(from: decoded)
+            return LoadedLibrary(
+                library: result.library,
+                changed: result.changed,
+                missingLocal: result.missingLocal,
+                hadNestedPlaylists: hadNestedPlaylists,
+                didLoad: true
+            )
         } catch {
-            NSLog("LinkPlay: failed to decode library.json: \(error)")
+            NSLog("SoundLink: failed to decode library.json: \(error)")
+            return LoadedLibrary(library: Library(), changed: false, missingLocal: 0, hadNestedPlaylists: false, didLoad: false)
         }
     }
 
-    /// Repairs the library on load: drops local tracks whose files no longer exist, merges
-    /// duplicate tracks that point to the same link (remapping playlist references) and
-    /// drops dangling or repeated playlist references.
-    @discardableResult
-    private func sanitize() -> (changed: Bool, missingLocal: Int) {
-        let beforeTracks = library.tracks
-        let beforePlaylists = library.playlists
+    /// Repairs a loaded library off the main actor: drops local tracks whose files no longer
+    /// exist, merges duplicate tracks that point to the same link (remapping playlist
+    /// references) and drops dangling or repeated playlist references.
+    nonisolated private static func sanitizedLibrary(from input: Library) -> (library: Library, changed: Bool, missingLocal: Int) {
+        var library = input
+        var changed = false
         var missingLocal = 0
 
         // Store every link once. Playlists only reference tracks by ID; duplicates that only
@@ -308,16 +367,25 @@ final class LibraryStore {
         var keyToIndex: [String: Int] = [:]
         var remap: [UUID: UUID] = [:]
         var uniqueTracks: [Track] = []
+        uniqueTracks.reserveCapacity(library.tracks.count)
+        var validIDs = Set<UUID>()
+        validIDs.reserveCapacity(library.tracks.count)
+
         for var track in library.tracks {
             // A local link whose file was deleted or moved can never play again — prune it.
-            if LibraryStore.isLocalTrack(track), !LibraryStore.localFileExists(track) {
+            if isLocalTrack(track), !localFileExists(track) {
                 missingLocal += 1
+                changed = true
                 continue
             }
             // Direct links don't need a second copy of the same URL in `streamURL`.
-            if track.isDirect { track.streamURL = nil }
-            let key = LibraryStore.canonicalLinkKey(track.sourceURL)
+            if track.isDirect, track.streamURL != nil {
+                track.streamURL = nil
+                changed = true
+            }
+            let key = canonicalLinkKey(track.sourceURL)
             if let index = keyToIndex[key] {
+                changed = true
                 var kept = uniqueTracks[index]
                 if (kept.title.trimmed.isEmpty || kept.title == "Без названия"),
                    !track.title.trimmed.isEmpty, track.title != "Без названия" {
@@ -333,25 +401,28 @@ final class LibraryStore {
             } else {
                 keyToIndex[key] = uniqueTracks.count
                 uniqueTracks.append(track)
+                validIDs.insert(track.id)
             }
         }
         library.tracks = uniqueTracks
 
-        let validIDs = Set(library.tracks.map(\.id))
         for i in library.playlists.indices {
             var seen = Set<UUID>()
             var ids: [UUID] = []
+            ids.reserveCapacity(library.playlists[i].trackIDs.count)
             for id in library.playlists[i].trackIDs {
                 let mapped = remap[id] ?? id
                 if validIDs.contains(mapped), seen.insert(mapped).inserted {
                     ids.append(mapped)
                 }
             }
-            library.playlists[i].trackIDs = ids
+            if ids != library.playlists[i].trackIDs {
+                library.playlists[i].trackIDs = ids
+                changed = true
+            }
         }
 
-        rebuildTrackIndices()
-        return (library.tracks != beforeTracks || library.playlists != beforePlaylists, missingLocal)
+        return (library, changed, missingLocal)
     }
 
     /// Returns the local file URL for a track when its link points at the file system.
@@ -497,7 +568,7 @@ final class LibraryStore {
             let data = try encoder.encode(library)
             try data.write(to: url, options: .atomic)
         } catch {
-            NSLog("LinkPlay: failed to save library.json: \(error)")
+            NSLog("SoundLink: failed to save library.json: \(error)")
         }
     }
 
@@ -560,6 +631,7 @@ final class LibraryStore {
     func importLink(_ raw: String) async {
         let input = raw.trimmed
         guard !input.isEmpty else { return }
+        await waitUntilLoaded()
         guard !isAdding else { return }
         isAdding = true
         defer { isAdding = false }
@@ -576,10 +648,10 @@ final class LibraryStore {
                 try await importDirectory(directory)
                 return
             }
-            // A LinkPlay config (local .lp/.json or a direct config link) is imported as a
+            // A SoundLink config (local .link or legacy .lp/.json or a direct config link) is imported as a
             // library/playlist config instead of being sent through audio extraction.
             if let configData = try await ConfigTransfer.loadConfigIfPresent(from: url) {
-                try importConfig(configData)
+                try await importConfig(configData)
                 return
             }
             let result = try await LinkExtractor.fetch(url: url)
@@ -647,7 +719,7 @@ final class LibraryStore {
         return "треков"
     }
 
-    // MARK: - Config import (LinkPlay .lp / .json)
+    // MARK: - Config import (SoundLink .link / legacy .lp / .json)
 
     private struct ConfigBatchResult {
         var newTracks = 0
@@ -737,11 +809,13 @@ final class LibraryStore {
         return result
     }
 
-    /// Imports a single LinkPlay config. Full-library and playlist configs auto-add/merge
+    /// Imports a single SoundLink config. Full-library and playlist configs auto-add/merge
     /// playlists by name; plain track lists open the playlist picker. Tracks are de-duplicated
     /// by canonical link, playlist refs by track ID, and missing local files are skipped.
-    private func importConfig(_ data: Data) throws {
-        let config = try ConfigTransfer.decode(data)
+    private func importConfig(_ data: Data) async throws {
+        let config = try await Task.detached(priority: .userInitiated) {
+            try ConfigTransfer.decode(data)
+        }.value
         let result = applyConfigs([config])
         save()
         flushPendingSave()
@@ -781,14 +855,18 @@ final class LibraryStore {
     /// files are added too, so a mixed folder of music and configs ends up fully in the app.
     /// A folder without configs keeps the classic behaviour (folder playlist prompt).
     private func importDirectory(_ directory: URL) async throws {
-        let configs = ConfigTransfer.loadLocalConfigs(in: directory)
+        let configs = await Task.detached(priority: .userInitiated) {
+            ConfigTransfer.loadLocalConfigs(in: directory)
+        }.value
         if configs.isEmpty {
             let result = try await LinkExtractor.fetch(url: directory)
             applyExtractResult(result)
             return
         }
 
-        let audioURLs = LinkExtractor.audioFiles(in: directory)
+        let audioURLs = await Task.detached(priority: .utility) {
+            LinkExtractor.audioFiles(in: directory)
+        }.value
         var result = applyConfigs(configs)
         var resolvedSet = Set(result.resolvedIDs)
 
@@ -849,7 +927,16 @@ final class LibraryStore {
 
     /// Builds the JSON config for one of the three export scopes. A playlist export may
     /// contain several playlists: tracks are the deduplicated union in playlist order.
-    func exportConfigData(for request: ConfigExportRequest) -> Data? {
+    /// Snapshotting happens on the main actor; JSON assembly and encoding run off it.
+    func exportConfigData(for request: ConfigExportRequest) async -> Data? {
+        await waitUntilLoaded()
+        let snapshot = library
+        return await Task.detached(priority: .userInitiated) {
+            LibraryStore.encodeExportData(request: request, library: snapshot)
+        }.value
+    }
+
+    nonisolated private static func encodeExportData(request: ConfigExportRequest, library: Library) -> Data? {
         switch request {
         case .library:
             return try? ConfigTransfer.encode(kind: .library, tracks: library.tracks, playlists: library.playlists)
@@ -859,13 +946,16 @@ final class LibraryStore {
                 .filter { seenPlaylistIDs.insert($0).inserted }
                 .compactMap { id in library.playlists.first { $0.id == id } }
             guard !playlists.isEmpty else { return nil }
+            var trackByID: [UUID: Track] = [:]
+            trackByID.reserveCapacity(library.tracks.count)
+            for track in library.tracks { trackByID[track.id] = track }
             var seenTracks = Set<UUID>()
             var tracks: [Track] = []
             var clean: [Playlist] = []
             for playlist in playlists {
                 var seenIDs = Set<UUID>()
                 let ids = playlist.trackIDs.filter { seenIDs.insert($0).inserted }
-                let playlistTracks = ids.compactMap { track(with: $0) }
+                let playlistTracks = ids.compactMap { trackByID[$0] }
                 for item in playlistTracks where seenTracks.insert(item.id).inserted {
                     tracks.append(item)
                 }
@@ -878,68 +968,88 @@ final class LibraryStore {
             }
             return try? ConfigTransfer.encode(kind: .playlist, tracks: tracks, playlists: clean)
         case .tracks(let ids):
+            let requested = Set(ids)
+            var trackByID: [UUID: Track] = [:]
+            for track in library.tracks where requested.contains(track.id) {
+                trackByID[track.id] = track
+            }
             var seen = Set<UUID>()
             var tracks: [Track] = []
             for id in ids where seen.insert(id).inserted {
-                if let track = track(with: id) { tracks.append(track) }
+                if let track = trackByID[id] { tracks.append(track) }
             }
             return try? ConfigTransfer.encode(kind: .tracks, tracks: tracks, playlists: [])
         }
     }
 
     func exportLibraryToFile() {
-        guard let data = exportConfigData(for: .library) else {
-            showToast("Не удалось подготовить конфиг", error: true)
-            return
+        Task { @MainActor [weak self] in
+            guard let self else { return }
+            guard let data = await self.exportConfigData(for: .library) else {
+                self.showToast("Не удалось подготовить конфиг", error: true)
+                return
+            }
+            self.presentExportSavePanel(data: data, suggestedName: "SoundLink.\(ConfigTransfer.fileExtension)")
         }
-        presentExportSavePanel(data: data, suggestedName: "LinkPlay.\(ConfigTransfer.fileExtension)")
     }
 
     func exportPlaylistToFile(_ playlistID: UUID) {
-        guard let playlist = library.playlists.first(where: { $0.id == playlistID }),
-              let data = exportConfigData(for: .playlists([playlistID])) else {
-            showToast("Не удалось подготовить конфиг", error: true)
-            return
+        Task { @MainActor [weak self] in
+            guard let self else { return }
+            guard let playlist = self.library.playlists.first(where: { $0.id == playlistID }),
+                  let data = await self.exportConfigData(for: .playlists([playlistID])) else {
+                self.showToast("Не удалось подготовить конфиг", error: true)
+                return
+            }
+            self.presentExportSavePanel(data: data, suggestedName: self.exportFileName(playlist.name))
         }
-        presentExportSavePanel(data: data, suggestedName: exportFileName(playlist.name))
     }
 
-    /// Exports all Shift-selected playlists as one `.lp` config and clears the batch
+    /// Exports all Shift-selected playlists as one `.link` config and clears the batch
     /// selection after the file has actually been saved.
     func exportSelectedPlaylistsToFile() {
         let selected = selectedPlaylistsInOrder
-        guard !selected.isEmpty,
-              let data = exportConfigData(for: .playlists(selected.map(\.id))) else {
+        guard !selected.isEmpty else {
             showToast("Не удалось подготовить конфиг", error: true)
             return
         }
+        let ids = selected.map(\.id)
         let suggestedName: String
         if selected.count == 1 {
             suggestedName = exportFileName(selected[0].name)
         } else {
-            suggestedName = "LinkPlay — Выбранные плейлисты.\(ConfigTransfer.fileExtension)"
+            suggestedName = "SoundLink — Выбранные плейлисты.\(ConfigTransfer.fileExtension)"
         }
-        presentExportSavePanel(data: data, suggestedName: suggestedName) { [weak self] in
-            self?.clearPlaylistSelection()
+        Task { @MainActor [weak self] in
+            guard let self else { return }
+            guard let data = await self.exportConfigData(for: .playlists(ids)) else {
+                self.showToast("Не удалось подготовить конфиг", error: true)
+                return
+            }
+            self.presentExportSavePanel(data: data, suggestedName: suggestedName) { [weak self] in
+                self?.clearPlaylistSelection()
+            }
         }
     }
 
     func exportTracksToFile(_ trackIDs: [UUID]) {
-        guard !trackIDs.isEmpty,
-              let data = exportConfigData(for: .tracks(trackIDs)) else { return }
-        presentExportSavePanel(data: data, suggestedName: "LinkPlay — Выбранные треки.\(ConfigTransfer.fileExtension)")
+        guard !trackIDs.isEmpty else { return }
+        Task { @MainActor [weak self] in
+            guard let self, let data = await self.exportConfigData(for: .tracks(trackIDs)) else { return }
+            self.presentExportSavePanel(data: data, suggestedName: "SoundLink — Выбранные треки.\(ConfigTransfer.fileExtension)")
+        }
     }
 
     private func exportFileName(_ base: String) -> String {
         let invalid = CharacterSet(charactersIn: "/:\\?%*|\"<>")
         let cleaned = base.components(separatedBy: invalid).joined(separator: " ").trimmed
         let safe = cleaned.isEmpty ? "Плейлист" : cleaned
-        return "LinkPlay — \(safe).\(ConfigTransfer.fileExtension)"
+        return "SoundLink — \(safe).\(ConfigTransfer.fileExtension)"
     }
 
-    /// Custom `.lp` document type (JSON inside) used by the export save panel.
+    /// Custom `.link` document type (JSON inside) used by the export save panel.
     private static let configContentType: UTType = {
-        if let declared = UTType("com.linkplay.config"),
+        if let declared = UTType("com.soundlink.config"),
            declared.tags[.filenameExtension]?.contains(ConfigTransfer.fileExtension) == true {
             return declared
         }
@@ -947,7 +1057,7 @@ final class LibraryStore {
     }()
 
     /// `NSSavePanel` may append the allowed extension even when the suggested name already
-    /// contains it (`config.lp.lp`). Collapse repeated native extensions before writing.
+    /// contains it (`config.link.link`). Collapse repeated native extensions before writing.
     private static func normalizedExportURL(_ url: URL) -> URL {
         let expected = ConfigTransfer.fileExtension.lowercased()
         let originalExtension = url.pathExtension
@@ -992,6 +1102,7 @@ final class LibraryStore {
            LibraryStore.canonicalLinkKey(library.tracks[index].sourceURL) == linkKey {
             // Refresh missing metadata for an already known link.
             var existing = library.tracks[index]
+            let previousThumbnail = existing.thumbnailURL
             if existing.title.trimmed.isEmpty || existing.title == "Без названия", !e.title.trimmed.isEmpty {
                 existing.title = e.title
             }
@@ -1006,6 +1117,11 @@ final class LibraryStore {
                 existing.sourceURL = e.sourceURL
             }
             library.tracks[index] = existing
+            if existing.thumbnailURL != previousThumbnail {
+                var previous = existing
+                previous.thumbnailURL = previousThumbnail
+                ArtworkStore.shared.removeArtwork(for: previous)
+            }
             let newKey = LibraryStore.canonicalLinkKey(existing.sourceURL)
             if newKey != linkKey {
                 if trackIndexByLink[linkKey] == index { trackIndexByLink.removeValue(forKey: linkKey) }
@@ -1025,7 +1141,7 @@ final class LibraryStore {
             isDirect: e.isDirect
         )
         if let artworkData = e.artworkData, track.thumbnailURL == nil {
-            ArtworkStore.shared.saveEmbedded(data: artworkData, for: track.id)
+            ArtworkStore.shared.saveEmbedded(data: artworkData, for: track)
         }
         library.tracks.append(track)
         let index = library.tracks.count - 1
@@ -1075,6 +1191,34 @@ final class LibraryStore {
         if let anchor = selectionAnchorID, !visibleIDs.contains(anchor) {
             selectionAnchorID = nil
         }
+    }
+
+    /// Selected track IDs in the order they appear in the current view. Cached per view and
+    /// selection revision so per-row bulk actions and header buttons stay O(1) after a change.
+    func orderedSelectedTrackIDs() -> [UUID] {
+        let view = trackListView
+        if let cached = cachedSelectedOrder,
+           cached.viewRevision == view.revision,
+           cached.selectionRevision == selectionRevision {
+            return cached.ids
+        }
+        var ids: [UUID] = []
+        if !selectedTrackIDs.isEmpty {
+            ids.reserveCapacity(min(selectedTrackIDs.count, view.rows.count))
+            for row in view.rows where selectedTrackIDs.contains(row.id) {
+                ids.append(row.id)
+            }
+        }
+        cachedSelectedOrder = (view.revision, selectionRevision, ids)
+        return ids
+    }
+
+    /// Track IDs a row action applies to: the whole selection in list order when this row is
+    /// part of a multi-selection, otherwise just this row.
+    func actionTrackIDs(for trackID: UUID) -> [UUID] {
+        guard selectedTrackIDs.contains(trackID), selectedTrackIDs.count > 1 else { return [trackID] }
+        let ordered = orderedSelectedTrackIDs()
+        return ordered.count > 1 ? ordered : [trackID]
     }
 
     // MARK: - Playlist picker
@@ -1235,6 +1379,18 @@ final class LibraryStore {
         save()
     }
 
+    /// Reorders playlists by dropping the dragged playlist onto another row. The dragged
+    /// playlist takes the target's position (moving down lands after the target, moving up
+    /// lands before it), matching standard list reordering.
+    func movePlaylist(_ id: UUID, to targetID: UUID) {
+        guard id != targetID,
+              let from = library.playlists.firstIndex(where: { $0.id == id }),
+              let to = library.playlists.firstIndex(where: { $0.id == targetID }) else { return }
+        let moved = library.playlists.remove(at: from)
+        library.playlists.insert(moved, at: to)
+        save()
+    }
+
     func deletePlaylist(_ id: UUID) {
         library.playlists.removeAll { $0.id == id }
         selectedPlaylistIDs.remove(id)
@@ -1320,6 +1476,7 @@ final class LibraryStore {
     }
 
     private func removeFromLibrary(_ trackIDs: Set<UUID>) {
+        let removedArtwork = library.tracks.filter { trackIDs.contains($0.id) }
         library.tracks.removeAll { trackIDs.contains($0.id) }
         for i in library.playlists.indices {
             library.playlists[i].trackIDs.removeAll { trackIDs.contains($0) }
@@ -1327,6 +1484,16 @@ final class LibraryStore {
         selectedTrackIDs.subtract(trackIDs)
         if let anchor = selectionAnchorID, trackIDs.contains(anchor) { selectionAnchorID = nil }
         rebuildTrackIndices()
+        for track in removedArtwork {
+            ArtworkStore.shared.removeArtwork(for: track)
+        }
+        pruneArtworkCache()
+        onTracksRemoved?(trackIDs)
+    }
+
+    private func pruneArtworkCache() {
+        let keys = Set(library.tracks.map { ArtworkStore.cacheKey(for: $0) })
+        ArtworkStore.shared.pruneOrphans(keeping: keys)
     }
 
     // MARK: - Toast

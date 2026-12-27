@@ -8,7 +8,7 @@ struct PlayerBar: View {
 
         HStack(spacing: 18) {
             nowPlaying
-                .frame(width: 290, alignment: .leading)
+                .frame(width: 330, alignment: .leading)
 
             Spacer(minLength: 0)
 
@@ -43,6 +43,16 @@ struct PlayerBar: View {
                         .font(.system(size: 12))
                         .foregroundStyle(Theme.textSecondary)
                         .lineLimit(1)
+                }
+                if let label = track.sourceLabel {
+                    Text(label)
+                        .font(.system(size: 10, weight: .semibold))
+                        .foregroundStyle(Theme.text.opacity(0.78))
+                        .padding(.horizontal, 8)
+                        .padding(.vertical, 4)
+                        .background(Capsule().fill(Color.white.opacity(0.085)))
+                        .overlay(Capsule().strokeBorder(Color.white.opacity(0.13), lineWidth: 0.6))
+                        .fixedSize()
                 }
             } else {
                 RoundedRectangle(cornerRadius: 10, style: .continuous)

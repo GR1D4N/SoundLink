@@ -11,18 +11,18 @@ enum ConfigTransferError: LocalizedError {
         case .fileNotFound: return "Файл конфига не найден"
         case .transferFailed(let message): return "Не удалось загрузить конфиг: \(message)"
         case .tooLarge: return "Файл конфига слишком большой"
-        case .invalidFormat: return "Это не конфиг LinkPlay"
+        case .invalidFormat: return "Неподдерживаемый формат"
         }
     }
 }
 
-enum ConfigKind: String {
+enum ConfigKind: String, Sendable {
     case library
     case playlist
     case tracks
 }
 
-struct ImportedConfig {
+struct ImportedConfig: Sendable {
     /// `library` / `playlist` are auto-added with their playlists; `nil` / `tracks` is a plain
     /// track list that should go through the playlist picker.
     var kind: ConfigKind?
@@ -30,22 +30,22 @@ struct ImportedConfig {
     var playlists: [Playlist]
 }
 
-enum ConfigExportRequest {
+enum ConfigExportRequest: Sendable {
     case library
     case playlists([UUID])
     case tracks([UUID])
 }
 
-/// Reads/writes LinkPlay JSON configs, both local files and direct HTTP(S) URLs.
-/// Exported files use the `.lp` extension (plain JSON inside); legacy `.json` configs are
+/// Reads/writes SoundLink JSON configs, both local files and direct HTTP(S) URLs.
+/// Exported files use the `.link` extension (plain JSON inside); legacy `.lp` / `.json` configs are
 /// still recognized. Local folders can be scanned for configs as a batch.
 /// Exported files are regular `Library`-shaped JSON plus `format`/`exportKind`, so a full
 /// export doubles as the base library config and still decodes as `Library`.
 enum ConfigTransfer {
     static let maxSize = 64 * 1024 * 1024
     /// Native config extension. The content stays JSON, `.json` is accepted on import too.
-    static let fileExtension = "lp"
-    static let supportedExtensions: Set<String> = ["lp", "json"]
+    static let fileExtension = "link"
+    static let supportedExtensions: Set<String> = ["link", "lp", "json"]
 
     private static let userAgent = "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/605.1.15 (KHTML, like Gecko) Version/17.0 Safari/605.1.15"
     private static let mediaHosts = [
@@ -67,7 +67,7 @@ enum ConfigTransfer {
 
     // MARK: - Loading from a path / URL
 
-    /// Returns config data when the URL points to a LinkPlay JSON config, or `nil` when it is
+    /// Returns config data when the URL points to a SoundLink JSON config, or `nil` when it is
     /// an ordinary link that should go through the audio/playlist extractor.
     static func loadConfigIfPresent(from url: URL) async throws -> Data? {
         if url.isFileURL {
@@ -113,7 +113,7 @@ enum ConfigTransfer {
 
     // MARK: - Configs inside a local directory
 
-    /// Every `.lp` / `.json` file inside the directory (recursively, hidden files skipped),
+    /// Every `.link` / legacy `.lp` / `.json` file inside the directory (recursively, hidden files skipped),
     /// sorted by path so multi-config imports are deterministic.
     static func configFileURLs(in directory: URL) -> [URL] {
         let fm = FileManager.default
@@ -133,7 +133,7 @@ enum ConfigTransfer {
         return files.sorted { $0.path.localizedStandardCompare($1.path) == .orderedAscending }
     }
 
-    /// Decodes all valid LinkPlay configs found in the directory. Files that are not valid
+    /// Decodes all valid SoundLink configs found in the directory. Files that are not valid
     /// configs (random JSON, broken files, oversized files) are ignored so a mixed folder of
     /// audio and other files still imports cleanly.
     static func loadLocalConfigs(in directory: URL) -> [ImportedConfig] {
@@ -191,13 +191,13 @@ enum ConfigTransfer {
         let contentType = (response.value(forHTTPHeaderField: "Content-Type") ?? "").lowercased()
         if contentType.contains("json") { return true }
         let disposition = (response.value(forHTTPHeaderField: "Content-Disposition") ?? "").lowercased()
-        return disposition.contains(".json") || disposition.contains(".\(fileExtension)")
+        return disposition.contains(".json") || disposition.contains(".\(fileExtension)") || disposition.contains(".lp")
     }
 
     // MARK: - Encoding / decoding
 
     private struct EncodedEnvelope: Encodable {
-        let format = "linkplay"
+        let format = "soundlink"
         let version = 1
         let exportKind: String
         let tracks: [Track]

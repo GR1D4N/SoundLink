@@ -5,15 +5,15 @@
 	<key>CFBundleDevelopmentRegion</key>
 	<string>ru</string>
 	<key>CFBundleExecutable</key>
-	<string>LinkPlay</string>
+	<string>SoundLink</string>
 	<key>CFBundleIdentifier</key>
-	<string>com.linkplay.app</string>
+	<string>com.soundlink.app</string>
 	<key>CFBundleInfoDictionaryVersion</key>
 	<string>6.0</string>
 	<key>CFBundleName</key>
-	<string>LinkPlay</string>
+	<string>SoundLink</string>
 	<key>CFBundleDisplayName</key>
-	<string>LinkPlay</string>
+	<string>SoundLink</string>
 	<key>CFBundlePackageType</key>
 	<string>APPL</string>
 	<key>CFBundleShortVersionString</key>
@@ -30,14 +30,14 @@
 	<array>
 		<dict>
 			<key>CFBundleTypeName</key>
-			<string>LinkPlay Config</string>
+			<string>SoundLink Config</string>
 			<key>CFBundleTypeRole</key>
 			<string>Editor</string>
 			<key>LSHandlerRank</key>
 			<string>Owner</string>
 			<key>LSItemContentTypes</key>
 			<array>
-				<string>com.linkplay.config</string>
+				<string>com.soundlink.config</string>
 			</array>
 		</dict>
 	</array>
@@ -45,9 +45,29 @@
 	<array>
 		<dict>
 			<key>UTTypeIdentifier</key>
-			<string>com.linkplay.config</string>
+			<string>com.soundlink.playlist</string>
 			<key>UTTypeDescription</key>
-			<string>LinkPlay Config</string>
+			<string>SoundLink Playlist</string>
+			<key>UTTypeConformsTo</key>
+			<array>
+				<string>public.data</string>
+			</array>
+		</dict>
+		<dict>
+			<key>UTTypeIdentifier</key>
+			<string>com.soundlink.track</string>
+			<key>UTTypeDescription</key>
+			<string>SoundLink Track</string>
+			<key>UTTypeConformsTo</key>
+			<array>
+				<string>public.data</string>
+			</array>
+		</dict>
+		<dict>
+			<key>UTTypeIdentifier</key>
+			<string>com.soundlink.config</string>
+			<key>UTTypeDescription</key>
+			<string>SoundLink Config</string>
 			<key>UTTypeConformsTo</key>
 			<array>
 				<string>public.json</string>
@@ -56,6 +76,7 @@
 			<dict>
 				<key>public.filename-extension</key>
 				<array>
+					<string>link</string>
 					<string>lp</string>
 				</array>
 				<key>public.mime-type</key>

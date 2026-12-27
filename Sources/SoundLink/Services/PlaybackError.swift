@@ -113,7 +113,25 @@ enum PlaybackErrorDescriber {
             case -11863, -11867:
                 return Info(message: "Трек больше недоступен на источнике.", httpStatus: status, isRetryable: false)
             case -11849:
-                return Info(message: "Не удалось загрузить данные потока. Проверьте подключение к интернету.", httpStatus: status, isRetryable: remote)
+                if youtube {
+                    return Info(
+                        message: "YouTube не отдал данные потока. Ссылка могла устареть — запустите трек ещё раз; если повторяется, обновите yt-dlp: brew upgrade yt-dlp.",
+                        httpStatus: status,
+                        isRetryable: true
+                    )
+                }
+                if vk {
+                    return Info(
+                        message: "VK Музыка не отдала данные потока. Ссылка могла устареть — запустите трек ещё раз.",
+                        httpStatus: status,
+                        isRetryable: true
+                    )
+                }
+                return Info(
+                    message: "Не удалось загрузить данные потока. Ссылка могла устареть или сервер ограничил доступ — проверьте подключение и запустите трек ещё раз.",
+                    httpStatus: status,
+                    isRetryable: remote
+                )
             case -11850:
                 return Info(message: "Сервер источника настроен неправильно и не отдаёт поток.", httpStatus: status, isRetryable: remote)
             case -11847, -11878:

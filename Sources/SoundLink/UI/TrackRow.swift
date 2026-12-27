@@ -18,18 +18,9 @@ struct TrackRow: View {
     private var isSelected: Bool { store.selectedTrackIDs.contains(track.id) }
 
     /// When this row belongs to the current selection, bulk actions apply to all selected tracks
-    /// (in list order); otherwise only to this row.
+    /// (in list order); otherwise only to this row. The store caches the ordered selection.
     private var actionTrackIDs: [UUID] {
-        let selected = store.selectedTrackIDs
-        if selected.contains(track.id) {
-            let ids = tracks.map(\.id).filter { selected.contains($0) }
-            if ids.count > 1 { return ids }
-        }
-        return [track.id]
-    }
-
-    private var dragPayload: String {
-        DragPayload.trackPayload(actionTrackIDs)
+        store.actionTrackIDs(for: track.id)
     }
 
     var body: some View {

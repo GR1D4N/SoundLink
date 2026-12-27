@@ -183,12 +183,7 @@ enum LinkExtractor {
         if isDirectory.boolValue {
             let files = audioFiles(in: fileURL)
             guard !files.isEmpty else { throw ExtractError.localNoAudio }
-            var tracks: [ExtractedTrack] = []
-            tracks.reserveCapacity(files.count)
-            for file in files {
-                let probed = await probeDirect(url: file)
-                tracks.append(makeDirectTrack(url: file, probed: probed, source: "Local"))
-            }
+            let tracks = await probeFiles(files, source: "Local")
             let rawName = fileURL.lastPathComponent.trimmed
             let name = rawName.isEmpty || rawName == "/" ? "Локальная папка" : rawName
             return .playlist(name: name, tracks: tracks, source: "Local")
@@ -199,6 +194,37 @@ enum LinkExtractor {
         }
         let probed = await probeDirect(url: fileURL)
         return .track(makeDirectTrack(url: fileURL, probed: probed, source: "Local"))
+    }
+
+    /// Probes files with a bounded number of concurrent AVFoundation tag reads while
+    /// preserving the sorted input order. Probing big folders sequentially is noticeably slower
+    /// than the disk scan itself.
+    private static func probeFiles(_ files: [URL], source: String) async -> [ExtractedTrack] {
+        guard !files.isEmpty else { return [] }
+        let maxConcurrent = min(4, files.count)
+        var results = [ExtractedTrack?](repeating: nil, count: files.count)
+        await withTaskGroup(of: (Int, ExtractedTrack).self) { group in
+            var nextIndex = 0
+            func enqueue(_ index: Int) {
+                let file = files[index]
+                group.addTask {
+                    let probed = await probeDirect(url: file)
+                    return (index, makeDirectTrack(url: file, probed: probed, source: source))
+                }
+            }
+            for _ in 0..<maxConcurrent {
+                enqueue(nextIndex)
+                nextIndex += 1
+            }
+            while let (index, track) = await group.next() {
+                results[index] = track
+                if nextIndex < files.count {
+                    enqueue(nextIndex)
+                    nextIndex += 1
+                }
+            }
+        }
+        return results.compactMap { $0 }
     }
 
     /// All supported audio files inside a directory (recursively, sorted by path).
