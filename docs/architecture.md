@@ -1,8 +1,9 @@
 # Архитектура SoundLink
 
-SoundLink — macOS-клиент (SwiftUI) и однопроцессный сервер (Go) для совместного
-прослушивания музыки. Ниже — карта решений: кто владеет транспортом, какие
-потоки данных идут между клиентом и сервером и какие компромиссы заложены.
+SoundLink — два нативных клиента (macOS — SwiftUI, Windows — Rust/egui) и
+однопроцессный сервер (Go) для совместного прослушивания музыки. Ниже — карта
+решений: кто владеет транспортом, какие потоки данных идут между клиентом и
+сервером и какие компромиссы заложены.
 
 ## Режимы клиента
 
@@ -38,6 +39,13 @@ SoundLink — macOS-клиент (SwiftUI) и однопроцессный се�
 - WebSocket `/api/v1/rooms/{id}/ws` — `welcome/state/queue/presence/pong/ack/error`.
   Клиент игнорирует сообщения со старым `queueRev`: ревизия растёт на сервере
   при каждой мутации очереди, поэтому доставка вне порядка не откатывает список.
+- Коалесинг рассылок (hub в `server/ws.go`): первая после затишья мутация
+  комнаты уходит сразу (leading edge), последующие в окне
+  `SL_BROADCAST_COALESCE` (120 мс) схлопываются в самые свежие снимки при
+  закрытии окна (`queue` перед `state`, presence не коалесится). Снимки
+  пересобираются к моменту отправки, `queueRev` монотонна — контракт для
+  клиентов не меняется, серия мутаций не рассылает пачку одинаковых ~65 КБ
+  снапшотов.
 - Синхронизация часов: клиент периодически шлёт `ping` с `clientTime`, сервер
   отвечает `pong` с `serverTime`. По середине RTT считается `clockOffset`
   (сглаживание 0.7/0.3), позиция трека выводится из `playback.updatedAt`
@@ -55,8 +63,22 @@ SoundLink — macOS-клиент (SwiftUI) и однопроцессный се�
   HTTP-слушателям `/stream/{id}/live`; медленный слушатель пропускает кадры
   (ADTS самосинхронизирующийся), поэтому вещатель не блокируется.
 - Слушатель получает билет (`/ticket`, проверяет `live`/`audio`), играет поток
-  и подключает чат `/ws`. Чат хранится в памяти стрима, история отдаётся
-  `GET /chat`, модерация — хостом.
+  и подключает чат `/ws`. История чата (300 сообщений) живёт в памяти стрима,
+  на диск пишется с дебаунсом (`SL_CHAT_SAVE_DEBOUNCE`, 2 с — не на каждое
+  сообщение), модерация — хостом.
+- Защита чата единая для WS и REST (`server/chat_policy.go`): длина до 1000
+  рун без тихого усечения, token bucket на идентичность (логин — хеш токена,
+  гость — IP) 20 токенов с пополнением 1/с; 5 отказов за 15 с — мут
+  `SL_CHAT_MUTE` (60 с) и закрытие чат-сокета кодом 1008 (`chat_spam`). Плюс
+  лимиты: входы `SL_LOGIN_PER_MINUTE` на IP, участники `SL_MAX_STREAM_USERS`,
+  live-слушатели `SL_MAX_LIVE_LISTENERS` (проверка до subscribe). Бан чата
+  не затрагивает аудио.
+- Клиенты (оба — одинаковый UX) хард-лимитят поле ввода (1000, счётчик при
+  приближении), показывают `rate_limited`/`chat_muted` кулдауном под полем
+  (`retryAfter` + 0,5 с, отправка заблокирована), а после `chat_kicked`/1008
+  переподключают чат только вручную. Восстановление live-звука ограничено
+  (экспонента 1,5→30 с, 6 попыток на 120 с), затем — кнопка ручного повтора;
+  обрыв ingest у вещателя переживает grace `SL_STREAM_GRACE` (45 с).
 
 ## Сервер
 
@@ -70,6 +92,10 @@ SoundLink — macOS-клиент (SwiftUI) и однопроцессный се�
 - Коалесированная запись: мутации помечают комнату dirty, запись откладывается
   на 300 мс (`SaveDebounce`) и сериализуется `saveMu`; остановка сервера
   сбрасывает всё.
+- Graceful shutdown (`cmd/server/main.go`): по сигналу в одном бюджете
+  `SL_SHUTDOWN_TIMEOUT` (10 с) останавливаются все запущенные HTTP-листенеры
+  (главный, TLS, redirect), затем освобождается guard-прокси yt-dlp, удаляются
+  эфемерные трансляции (с финальным сбросом чата) и флешатся комнаты.
 
 ## Безопасность
 
@@ -83,6 +109,14 @@ SoundLink — macOS-клиент (SwiftUI) и однопроцессный се�
   соединяется только с публичным IP; приватные диапазоны/loopback запрещены,
   redirect ограничен 10. `SL_ALLOW_PRIVATE_SOURCES` — осознанный выход для
   локальной разработки.
+- yt-dlp под той же политикой: внешний процесс резолвил DNS сам, поэтому
+  `server.New` поднимает в процессе guard-прокси на 127.0.0.1
+  (`netguard/proxy.go`) и передаёт его yt-dlp через `--proxy`. Абсолютные URL
+  переподписываются guarded-клиентом, CONNECT резолвится один раз и диалится
+  на конкретный проверенный публичный IP — окно DNS-rebinding между проверкой
+  и соединением закрыто. Флаг `SL_YTDLP_PROXY` (по умолчанию включён);
+  при `SL_ALLOW_PRIVATE_SOURCES` прокси не поднимается (режим сам разрешает
+  приватные адреса).
 - Доверенные прокси: `X-Forwarded-For/-Host/-Proto` учитываются только если
   запрос пришёл из сети `SL_TRUSTED_PROXIES`; иначе берётся `RemoteAddr`.
 
@@ -102,11 +136,18 @@ SoundLink — macOS-клиент (SwiftUI) и однопроцессный се�
 
 ## Ссылки на файлы
 
-- Клиент: `MacOS/Sources/SoundLink/Services/AudioPlayer.swift`,
+- Клиент (общая схема для обеих платформ):
+  `MacOS/Sources/SoundLink/Services/AudioPlayer.swift` (в т.ч. stall-обработка),
   `Rooms/RoomsStore.swift`, `Rooms/RoomSocket.swift`,
   `Streams/StreamsStore.swift`, `Streams/StreamSocket.swift`,
+  `Streams/StreamRetryPolicy.swift` (чистая backoff-политика эфира),
   `Dev/DevHooks.swift`.
+  Windows — те же состояния в `Windows/src/streams.rs`, `rooms.rs`
+  (bounded outbox), `services/capture.rs` (SPSC-кольцо + encode-тред) и
+  общий `util.rs::resample` (антиалиасинг).
 - Хранение библиотеки: `Services/LibraryStore.swift`,
-  `Services/LibraryPersistence.swift`, `Services/ConfigTransfer.swift`.
-- Сервер: `Server/internal/server/server.go`, `room/manager.go`,
-  `server/stream_live.go`, `extract/vk.go`, `netguard/netguard.go`.
+  `Services/LibraryPersistence.swift` (`.bak`, карантин повреждённых),
+  `Services/ConfigTransfer.swift`.
+- Сервер: `Server/internal/server/server.go`, `server/chat_policy.go`,
+  `room/manager.go`, `server/stream_live.go`, `server/ws.go` (коалесинг),
+  `extract/vk.go`, `netguard/netguard.go`, `netguard/proxy.go`.

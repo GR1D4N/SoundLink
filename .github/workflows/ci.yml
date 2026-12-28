@@ -22,6 +22,9 @@ jobs:
           cache: true
           cache-dependency-path: Server/go.sum
 
+      - name: install yt-dlp
+        run: pipx install yt-dlp || pip install --user yt-dlp
+
       - name: gofmt
         run: |
           unformatted="$(gofmt -l .)"
@@ -54,3 +57,26 @@ jobs:
           else
             echo "MacOS/Tests does not exist; skipping swift test"
           fi
+
+  windows:
+    runs-on: windows-latest
+    defaults:
+      run:
+        shell: bash
+        working-directory: Windows
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          components: rustfmt
+
+      - uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: Windows
+
+      - name: cargo fmt
+        run: cargo fmt --check
+
+      - name: cargo test
+        run: cargo test

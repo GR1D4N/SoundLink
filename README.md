@@ -7,7 +7,7 @@
 ```text
 SoundLink/
 ├── MacOS/     # Нативный клиент для macOS (SwiftUI + AVFoundation)
-├── Windows/   # Клиент для Windows (заготовка, пока пустая)
+├── Windows/   # Нативный клиент для Windows (Rust: egui, cpal)
 └── Server/    # Сервер комнат (Go): REST + WebSocket, парсинг ссылок, проксирование аудио
 ```
 
@@ -15,7 +15,7 @@ SoundLink/
 |---|---|---|
 | **MacOS/** | Swift 6, SwiftUI, AVFoundation | [MacOS/README.md](MacOS/README.md) |
 | **Server/** | Go 1.27+, gorilla/websocket, yt-dlp | [Server/README.md](Server/README.md) — контракт REST/WS и деплой |
-| **Windows/** | — | future |
+| **Windows/** | Rust, egui/eframe, cpal, Symphonia | [Windows/README.md](Windows/README.md) |
 
 ## Быстрый старт
 
@@ -23,8 +23,11 @@ SoundLink/
 # 1. Сервер (dev, без TLS)
 cd Server && Scripts/run.sh                 # http://127.0.0.1:8090
 
-# 2. Клиент
+# 2. Клиент (macOS)
 cd MacOS && Scripts/run.sh                  # сборка и запуск SoundLink.app
+
+# 2. Клиент (Windows, Rust/egui)
+cd Windows && .\scripts\run.ps1             # из исходников; release — scripts\build.ps1
 ```
 
 В клиенте: раздел **ROOM'S** в сайдбаре → «+» → название комнаты, адрес сервера
