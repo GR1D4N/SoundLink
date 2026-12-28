@@ -7,7 +7,6 @@ use std::time::{Duration, Instant};
 
 use futures_util::{SinkExt, StreamExt};
 use serde_json::{json, Value};
-use tokio::sync::mpsc::UnboundedSender;
 use tokio_tungstenite::tungstenite::client::IntoClientRequest;
 use tokio_tungstenite::tungstenite::Message;
 use uuid::Uuid;
@@ -49,6 +48,39 @@ pub fn reconnect_delay(attempt: u32) -> f64 {
     base * rand::random::<f64>() * 0.4 + base * 0.8
 }
 
+/// P5: capacity of the room WS outbox. Ping/queue/command traffic is sparse
+/// (a ping every 15 s, commands only on user action); 256 queued JSON values
+/// already mean the writer loop is wedged for many seconds.
+pub const ROOM_OUTBOX_CAPACITY: usize = 256;
+
+/// Outcome of an outbox hand-off: either the frame was accepted or the
+/// connection is too slow/dead and must be treated as stale.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum OutboxEvent {
+    Sent,
+    Stale,
+}
+
+/// Bounded sender for the room WebSocket writer task (P5). Overflow or a
+/// dropped receiver mean the socket is behind: the caller marks the
+/// connection stale, drops it and schedules the regular reconnect — the same
+/// policy the server applies to slow clients.
+pub struct RoomOutbox {
+    tx: tokio::sync::mpsc::Sender<Value>,
+}
+
+impl RoomOutbox {
+    /// Non-blocking hand-off; never allocates beyond the queued `Value`.
+    pub fn send(&self, value: Value) -> OutboxEvent {
+        match self.tx.try_send(value) {
+            Ok(()) => OutboxEvent::Sent,
+            // Full (slow writer) or closed (socket task gone): either way the
+            // transport cannot guarantee delivery of this message now.
+            Err(_) => OutboxEvent::Stale,
+        }
+    }
+}
+
 /// Ceiling for the transit-lag correction applied when an anchor is taken: a
 /// skewed local clock may pretend a message is hours late, and the playhead must
 /// not teleport because of it (the next state message reconciles the position).
@@ -71,7 +103,7 @@ pub struct RoomsState {
     pub last_pong: Instant,
     pub last_ping: Instant,
     pub last_reconcile: Instant,
-    pub ws_tx: Option<UnboundedSender<Value>>,
+    pub ws_tx: Option<RoomOutbox>,
     pub ws_generation: u64,
     pub reconnect_attempts: u32,
     pub reconnect_deadline: Option<Instant>,
@@ -893,8 +925,14 @@ pub async fn upload_file(
 }
 
 /// Spawns the room WebSocket; returns a sender for outgoing JSON messages.
-pub fn spawn_socket(net: &Net, room: &SavedRoom, generation: u64) -> UnboundedSender<Value> {
-    let (out_tx, mut out_rx) = tokio::sync::mpsc::unbounded_channel::<Value>();
+///
+/// P5: the outbox is BOUNDED (256 messages) instead of unbounded. When the
+/// socket cannot drain fast enough, `RoomOutbox::send` reports `Stale` and the
+/// caller (app/room_impl.rs) tears the connection down and lets the existing
+/// reconnect policy take over — the mirror of the server kicking slow
+/// clients, so a stalled room link can never grow a memory-backed backlog.
+pub fn spawn_socket(net: &Net, room: &SavedRoom, generation: u64) -> RoomOutbox {
+    let (out_tx, mut out_rx) = tokio::sync::mpsc::channel::<Value>(ROOM_OUTBOX_CAPACITY);
     let net = net.clone();
     let base = room.base();
     let room_id = room.id.clone();
@@ -979,7 +1017,7 @@ pub fn spawn_socket(net: &Net, room: &SavedRoom, generation: u64) -> UnboundedSe
         let _ = socket.close(None).await;
         notify_disconnected(&net, generation, &room_id, None);
     });
-    out_tx
+    RoomOutbox { tx: out_tx }
 }
 
 fn notify_disconnected(net: &Net, generation: u64, room_id: &str, reason: Option<String>) {
@@ -1180,5 +1218,35 @@ mod tests {
             warning.as_deref(),
             Some("Источник «a…»: доступ запрещён; Не загружено файлов: 2 (первая: файл «X»)")
         );
+    }
+
+    /// P5: bounded outbox policy — accepted while below capacity, `Stale`
+    /// once the writer falls behind, and `Stale` when the socket task is
+    /// gone. `Stale` is what the app maps to "drop + reconnect by policy";
+    /// the pure decision itself is the function under test.
+    #[test]
+    fn room_outbox_overflow_reports_stale() {
+        let (tx, rx) = tokio::sync::mpsc::channel::<Value>(ROOM_OUTBOX_CAPACITY);
+        let outbox = RoomOutbox { tx };
+        for index in 0..ROOM_OUTBOX_CAPACITY {
+            assert_eq!(
+                outbox.send(json!({"i": index})),
+                OutboxEvent::Sent,
+                "queue must accept up to capacity without a reader"
+            );
+        }
+        assert_eq!(
+            outbox.send(json!({"late": true})),
+            OutboxEvent::Stale,
+            "an overflown bounded queue marks the connection stale"
+        );
+        // A drained queue accepts again…
+        drop(rx);
+        let (tx, rx) = tokio::sync::mpsc::channel::<Value>(ROOM_OUTBOX_CAPACITY);
+        let outbox = RoomOutbox { tx };
+        assert_eq!(outbox.send(json!({})), OutboxEvent::Sent);
+        drop(rx);
+        // …and a dead socket task is stale as well.
+        assert_eq!(outbox.send(json!({})), OutboxEvent::Stale);
     }
 }

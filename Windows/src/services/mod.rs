@@ -13,11 +13,19 @@ pub mod vk;
 /// One user-facing error. `message` is shown in toasts / playback banners;
 /// `http_status` lets playback retries classify ticket/upstream failures the
 /// same way the macOS client does.
+///
+/// §2.2 (P5 chat policy): `code` carries the machine-readable server error
+/// code (`chat_too_long`, `rate_limited`, `chat_muted`, `chat_kicked`, …) and
+/// `retry_after_ms` the server's `retryAfter` (from the WS frame or the REST
+/// `Retry-After` header) so the client can apply the same cooldown policy over
+/// both transports.
 #[derive(Clone, Debug)]
 pub struct AppError {
     pub message: String,
     pub http_status: Option<u16>,
     pub retryable: bool,
+    pub code: Option<String>,
+    pub retry_after_ms: Option<u64>,
 }
 
 impl AppError {
@@ -26,6 +34,8 @@ impl AppError {
             message: message.into(),
             http_status: None,
             retryable: false,
+            code: None,
+            retry_after_ms: None,
         }
     }
 
@@ -34,6 +44,8 @@ impl AppError {
             message: message.into(),
             http_status: None,
             retryable: true,
+            code: None,
+            retry_after_ms: None,
         }
     }
 
@@ -42,7 +54,17 @@ impl AppError {
             message: message.into(),
             http_status: Some(status),
             retryable,
+            code: None,
+            retry_after_ms: None,
         }
+    }
+
+    /// Attaches a machine-readable code (and optionally `retryAfter`) to an
+    /// otherwise classified error (chat policy, §2.2).
+    pub fn with_code(mut self, code: impl Into<String>, retry_after_ms: Option<u64>) -> Self {
+        self.code = Some(code.into());
+        self.retry_after_ms = retry_after_ms;
+        self
     }
 }
 
@@ -71,5 +93,7 @@ pub fn network_error(error: &reqwest::Error) -> AppError {
         message: text,
         http_status: status,
         retryable: true,
+        code: None,
+        retry_after_ms: None,
     }
 }

@@ -2,9 +2,11 @@
 //! listener playback tickets and the background refresh loop.
 
 use std::collections::HashMap;
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::time::{Duration, Instant};
 
 use futures_util::{SinkExt, StreamExt};
+use parking_lot::Mutex;
 use serde_json::{json, Value};
 use tokio::sync::mpsc::{self};
 use tokio_tungstenite::tungstenite::client::IntoClientRequest;
@@ -16,6 +18,103 @@ use crate::net::Net;
 use crate::paths;
 use crate::services::capture::AudioInputSource;
 use crate::services::{network_error, AppError};
+
+/// §2.2: hard limit on chat message length (characters), mirroring the
+/// server's `SL_CHAT_MAX_RUNES`. The input truncates here and the counter
+/// appears well before it.
+pub const CHAT_MAX_CHARS: usize = 1000;
+/// Show the length counter once the draft approaches the hard limit.
+pub const CHAT_COUNTER_VISIBLE_FROM: usize = 900;
+/// P5 §2.2: the client-side cooldown is the server `retryAfter` plus 0.5 s
+/// of margin, so a re-send never races the server's token bucket.
+pub const CHAT_COOLDOWN_PAD: Duration = Duration::from_millis(500);
+/// WebSocket close code 1008 (policy violation). The server closes the chat
+/// socket with it after `chat_kicked`; a manual reconnect is then required.
+pub const CHAT_KICK_CLOSE: u16 = 1008;
+
+/// Hand-off between the capture encoder thread and the ingest socket (P5).
+/// Frames go straight into the bounded 512 queue of `spawn_socket`
+/// (`SocketSender::binary`) — the UI thread no longer ferries audio bytes.
+/// Flags and counters are atomics so the encoder never blocks behind the UI:
+/// * `attach`/`detach` follow the ingest socket lifecycle (UI thread);
+/// * `set_broadcasting`/`set_muted` mirror the UI state that used to gate the
+///   frame ferry in `handle_capture_event`;
+/// * byte/drop accounting moved with the ferry, read back once a second by
+///   `tick_streams` for the bitrate and the "потери кадров" indicator.
+#[derive(Default)]
+pub struct IngestSink {
+    sender: Mutex<Option<SocketSender>>,
+    broadcasting: AtomicBool,
+    muted: AtomicBool,
+    bytes_sent: AtomicU64,
+    frames_dropped: AtomicU64,
+    bytes_dropped: AtomicU64,
+}
+
+impl IngestSink {
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    pub fn attach(&self, sender: SocketSender) {
+        *self.sender.lock() = Some(sender);
+    }
+
+    pub fn detach(&self) {
+        *self.sender.lock() = None;
+    }
+
+    pub fn set_broadcasting(&self, value: bool) {
+        self.broadcasting.store(value, Ordering::Relaxed);
+    }
+
+    pub fn set_muted(&self, value: bool) {
+        self.muted.store(value, Ordering::Relaxed);
+    }
+
+    pub fn reset_stats(&self) {
+        self.bytes_sent.store(0, Ordering::Relaxed);
+        self.frames_dropped.store(0, Ordering::Relaxed);
+        self.bytes_dropped.store(0, Ordering::Relaxed);
+    }
+
+    /// Takes the per-second throughput counter (bitrate sampling).
+    pub fn take_bytes_sent(&self) -> u64 {
+        self.bytes_sent.swap(0, Ordering::Relaxed)
+    }
+
+    /// Cumulative drop counters (the UI mirrors them for display).
+    pub fn frames_dropped(&self) -> u64 {
+        self.frames_dropped.load(Ordering::Relaxed)
+    }
+
+    pub fn bytes_dropped(&self) -> u64 {
+        self.bytes_dropped.load(Ordering::Relaxed)
+    }
+
+    /// Encoder-thread entry point for one encoded ADTS block. The gating
+    /// (offline/muted ⇒ silently skipped) and the drop accounting (full
+    /// bounded queue ⇒ counted) are exactly what the old UI-thread ferry
+    /// did in `App::handle_capture_event`.
+    pub fn push_frame(&self, frame: &[u8]) {
+        if !self.broadcasting.load(Ordering::Relaxed) || self.muted.load(Ordering::Relaxed) {
+            return;
+        }
+        let guard = self.sender.lock();
+        let Some(sender) = guard.as_ref() else {
+            return;
+        };
+        let len = frame.len() as u64;
+        if sender.binary(frame.to_vec()) {
+            self.bytes_sent.fetch_add(len, Ordering::Relaxed);
+        } else {
+            // Bounded uplink queue is full: the frame is dropped. Count it so
+            // the UI can surface degraded capture.
+            self.frames_dropped.fetch_add(1, Ordering::Relaxed);
+            self.bytes_dropped.fetch_add(len, Ordering::Relaxed);
+        }
+    }
+}
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum StreamConnection {
@@ -81,16 +180,28 @@ pub struct StreamsState {
 
     pub chat_tx: Option<SocketSender>,
     pub ingest_tx: Option<SocketSender>,
+    /// Shared with the capture encoder thread: ADTS frames enter the ingest
+    /// queue there directly, bypassing the UI (P5).
+    pub ingest: std::sync::Arc<IngestSink>,
     pub chat_generation: u64,
     pub ingest_generation: u64,
     pub ingest_keepalive: Instant,
-    pub bytes_sent: u64,
     pub frames_dropped: u64,
     pub bytes_dropped: u64,
     pub last_bitrate_tick: Instant,
     pub chat_reconnect_attempts: u32,
     pub chat_reconnect_at: Option<Instant>,
     pub chat_backoff_warned: bool,
+    /// §2.2 client policy: a message rendered under the chat input
+    /// (`chat_too_long`, kick banner, …).
+    pub chat_error: Option<String>,
+    /// Send-disabled cooldown end (rate_limited/chat_muted, retryAfter + pad).
+    pub chat_retry_at: Option<Instant>,
+    /// Human-readable prefix for the countdown line tied to `chat_retry_at`.
+    pub chat_retry_label: Option<String>,
+    /// `chat_kicked` / close 1008: automatic chat reconnect is suppressed
+    /// until the user presses the manual reconnect button.
+    pub chat_kicked: bool,
     pub ingest_reconnect_at: Option<Instant>,
     pub next_refresh: Instant,
     pub refresh_inflight: bool,
@@ -139,16 +250,20 @@ impl StreamsState {
             selected_source_id: None,
             chat_tx: None,
             ingest_tx: None,
+            ingest: std::sync::Arc::new(IngestSink::new()),
             chat_generation: 0,
             ingest_generation: 0,
             ingest_keepalive: Instant::now(),
-            bytes_sent: 0,
             frames_dropped: 0,
             bytes_dropped: 0,
             last_bitrate_tick: Instant::now(),
             chat_reconnect_attempts: 0,
             chat_reconnect_at: None,
             chat_backoff_warned: false,
+            chat_error: None,
+            chat_retry_at: None,
+            chat_retry_label: None,
+            chat_kicked: false,
             ingest_reconnect_at: None,
             next_refresh: Instant::now() + Duration::from_secs(30),
             refresh_inflight: false,
@@ -247,6 +362,79 @@ impl StreamsState {
         self.chat_reconnect_attempts = 0;
         self.chat_reconnect_at = None;
         self.chat_backoff_warned = false;
+        // §2.2: banners/cooldown/kick state belong to the joined stream, a new
+        // socket starts clean.
+        self.chat_error = None;
+        self.chat_retry_at = None;
+        self.chat_retry_label = None;
+        self.chat_kicked = false;
+    }
+
+    // -- Ingest ferry helpers (P5): keep `StreamsState` flags and the atomic
+    // sink the encoder thread reads in lock-step. --
+
+    /// Swaps in a freshly spawned ingest socket; the old one is superseded by
+    /// generation, the sink follows the new sender immediately.
+    pub fn attach_ingest(&mut self, sender: SocketSender) {
+        self.ingest_tx = Some(sender.clone());
+        self.ingest.attach(sender);
+    }
+
+    /// Drops the ingest socket from both the UI and the encoder side.
+    pub fn clear_ingest(&mut self) {
+        self.ingest_tx = None;
+        self.ingest.detach();
+    }
+
+    pub fn set_broadcasting(&mut self, value: bool) {
+        self.is_broadcasting = value;
+        self.ingest.set_broadcasting(value);
+    }
+
+    pub fn set_muted(&mut self, value: bool) {
+        self.is_muted = value;
+        self.ingest.set_muted(value);
+    }
+
+    pub fn reset_ingest_stats(&mut self) {
+        self.frames_dropped = 0;
+        self.bytes_dropped = 0;
+        self.ingest.reset_stats();
+    }
+
+    /// §2.2: applies the shared chat-error policy for a server code, whether
+    /// it arrived as a WS `error` frame or a REST failure.
+    pub fn apply_chat_policy(&mut self, code: &str, retry_after: Option<u64>) {
+        let retry_ms = retry_after.unwrap_or(5_000);
+        match code {
+            "chat_too_long" => {
+                self.chat_error = Some(format!(
+                    "Сообщение длиннее {CHAT_MAX_CHARS} символов — сократите его"
+                ));
+                self.chat_retry_at = None;
+                self.chat_retry_label = None;
+            }
+            "rate_limited" => {
+                self.chat_retry_at =
+                    Some(Instant::now() + Duration::from_millis(retry_ms) + CHAT_COOLDOWN_PAD);
+                self.chat_retry_label = Some("Слишком часто".to_string());
+                self.chat_error = None;
+            }
+            "chat_muted" => {
+                self.chat_retry_at =
+                    Some(Instant::now() + Duration::from_millis(retry_ms) + CHAT_COOLDOWN_PAD);
+                self.chat_retry_label = Some("Вы не можете писать в чат ещё".to_string());
+                self.chat_error = None;
+            }
+            "chat_kicked" => {
+                self.chat_kicked = true;
+                self.chat_error =
+                    Some("Временный бан за спам: чат отключён, переподключение вручную".into());
+                self.chat_retry_at = None;
+                self.chat_retry_label = None;
+            }
+            _ => {}
+        }
     }
 
     pub fn append_chat(&mut self, message: StreamChatMessage) {
@@ -294,6 +482,9 @@ pub async fn rest(
         ))
     })?;
     let status = response.status();
+    // §2.2: `Retry-After` is seconds on REST (WS frames carry milliseconds).
+    // Read the headers before `bytes()` consumes the response.
+    let retry_after_ms = response_retry_after_ms(response.headers());
     let bytes = response.bytes().await.unwrap_or_default();
     if !status.is_success() {
         let value: Value = serde_json::from_slice(&bytes).unwrap_or(Value::Null);
@@ -303,6 +494,16 @@ pub async fn rest(
             .and_then(|v| v.as_str())
             .map(|s| s.to_string());
         let status_code = status.as_u16();
+        // §2.2: the chat policy errors are surfaced as classified codes so the
+        // UI applies the same cooldown/banner behaviour as on the WS path.
+        if matches!(
+            code,
+            "chat_too_long" | "rate_limited" | "chat_muted" | "chat_kicked"
+        ) {
+            let message = message.unwrap_or_else(|| format!("Чат отклонил сообщение ({code})"));
+            return Err(AppError::with_status(message, status_code, false)
+                .with_code(code, Some(retry_after_ms.unwrap_or(5_000))));
+        }
         if status_code == 404 {
             // Match rooms.rs: expose the code so callers branch on
             // `http_status == Some(404)` instead of substring-matching the
@@ -335,6 +536,28 @@ pub async fn rest(
         return Ok(Value::Object(Default::default()));
     }
     Ok(serde_json::from_slice(&bytes).unwrap_or(Value::Null))
+}
+
+/// Parses a REST `Retry-After` header (seconds) into milliseconds. The
+/// HTTP-date form is clamped to a polite 5 s instead of trusting the local
+/// clock; missing/garbage values yield `None`.
+fn response_retry_after_ms(headers: &reqwest::header::HeaderMap) -> Option<u64> {
+    let value = headers.get(reqwest::header::RETRY_AFTER)?.to_str().ok()?;
+    match value.trim().parse::<u64>() {
+        Ok(seconds) => Some(seconds.saturating_mul(1000)),
+        Err(_) => Some(5_000),
+    }
+}
+
+/// Pure form of [`response_retry_after_ms`] for tests.
+#[cfg(test)]
+fn retry_after_header_to_ms(raw: &str) -> Option<u64> {
+    let mut headers = reqwest::header::HeaderMap::new();
+    headers.insert(
+        reqwest::header::RETRY_AFTER,
+        reqwest::header::HeaderValue::from_str(raw).ok()?,
+    );
+    response_retry_after_ms(&headers)
 }
 
 pub fn server_base(raw: &str) -> Result<String, AppError> {
@@ -665,7 +888,7 @@ pub fn spawn_socket(
         let mut request = match url.as_str().into_client_request() {
             Ok(request) => request,
             Err(_) => {
-                notify_state(&net_clone, generation, mode, false, Some("Некорректный адрес сервера".into()));
+                notify_state(&net_clone, generation, mode, false, Some("Некорректный адрес сервера".into()), None);
                 return;
             }
         };
@@ -681,15 +904,19 @@ pub fn spawn_socket(
         let (mut socket, _) = match connect {
             Ok(Ok(pair)) => pair,
             Ok(Err(_)) => {
-                notify_state(&net_clone, generation, mode, false, Some("Нет связи с сервером".into()));
+                notify_state(&net_clone, generation, mode, false, Some("Нет связи с сервером".into()), None);
                 return;
             }
             Err(_) => {
-                notify_state(&net_clone, generation, mode, false, Some("Сервер не отвечает".into()));
+                notify_state(&net_clone, generation, mode, false, Some("Сервер не отвечает".into()), None);
                 return;
             }
         };
-        notify_state(&net_clone, generation, mode, true, None);
+        notify_state(&net_clone, generation, mode, true, None, None);
+        // P5 §2.2: the server kicks spam-flooded chat connections with close
+        // code 1008; the app must tell that apart from a plain network drop
+        // (which keeps the existing backoff reconnect).
+        let mut close_code: Option<u16> = None;
         loop {
             tokio::select! {
                 message = socket.next() => {
@@ -709,7 +936,11 @@ pub fn spawn_socket(
                         Some(Ok(Message::Ping(payload))) => {
                             let _ = socket.send(Message::Pong(payload)).await;
                         }
-                        Some(Ok(Message::Close(_))) | None => break,
+                        Some(Ok(Message::Close(frame))) => {
+                            close_code = frame.map(|frame| u16::from(frame.code));
+                            break;
+                        }
+                        None => break,
                         Some(Err(_)) => break,
                         _ => {}
                     }
@@ -732,7 +963,7 @@ pub fn spawn_socket(
             }
         }
         let _ = socket.close(None).await;
-        notify_state(&net_clone, generation, mode, false, None);
+        notify_state(&net_clone, generation, mode, false, None, close_code);
     });
     SocketSender { tx }
 }
@@ -761,7 +992,108 @@ fn notify_state(
     mode: SocketMode,
     connected: bool,
     reason: Option<String>,
+    close_code: Option<u16>,
 ) {
     let net = net.clone();
-    net.ui(move |app| app.stream_socket_state(generation, mode, connected, reason));
+    net.ui(move |app| app.stream_socket_state(generation, mode, connected, reason, close_code));
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn retry_after_header_parses_seconds() {
+        assert_eq!(retry_after_header_to_ms("3"), Some(3_000));
+        assert_eq!(retry_after_header_to_ms(" 12 "), Some(12_000));
+        // HTTP-date form: clamped politely rather than trusting the clock.
+        assert_eq!(
+            retry_after_header_to_ms("Wed, 21 Oct 2015 07:28:00 GMT"),
+            Some(5_000)
+        );
+        assert_eq!(retry_after_header_to_ms(""), Some(5_000));
+    }
+
+    #[test]
+    fn chat_policy_cooldown_pads_server_retry_after() {
+        let mut state = StreamsState::new();
+        state.apply_chat_policy("rate_limited", Some(1_200));
+        let until = state.chat_retry_at.expect("cooldown armed");
+        let remaining = until.saturating_duration_since(Instant::now());
+        // 1200 ms from the server + 500 ms pad, minus test-execution slack.
+        assert!(
+            remaining > Duration::from_millis(1_600) && remaining <= Duration::from_millis(1_750),
+            "unexpected cooldown {remaining:?}"
+        );
+        assert!(!state.chat_kicked);
+        assert!(state.chat_error.is_none());
+        assert!(state.chat_retry_label.is_some());
+    }
+
+    #[test]
+    fn chat_policy_kick_suppresses_reconnect_state() {
+        let mut state = StreamsState::new();
+        state.apply_chat_policy("chat_kicked", None);
+        assert!(state.chat_kicked);
+        assert!(state.chat_error.is_some());
+        assert!(state.chat_retry_at.is_none());
+        // `close_chat` (stream leave / manual reconnect path) clears it.
+        state.close_chat();
+        assert!(!state.chat_kicked);
+        assert!(state.chat_error.is_none());
+    }
+
+    #[test]
+    fn chat_policy_too_long_needs_no_cooldown() {
+        let mut state = StreamsState::new();
+        state.apply_chat_policy("chat_too_long", Some(999_999));
+        assert!(state.chat_retry_at.is_none());
+        assert!(state.chat_error.is_some());
+    }
+
+    #[test]
+    fn ingest_sink_gate_and_drop_accounting_match_the_old_ferry() {
+        // Mirrors the removed `CaptureEvent::Data` path on `App`:
+        // not broadcasting or muted ⇒ silent skip; attached queue full ⇒
+        // counted as a dropped frame; detached ⇒ nothing.
+        let sink = IngestSink::new();
+        sink.push_frame(b"abcd");
+        assert_eq!(sink.frames_dropped(), 0);
+        assert_eq!(sink.take_bytes_sent(), 0);
+
+        // A sender whose receiver was dropped fails `try_send` ⇒ the frame is
+        // counted like a full bounded queue would (same policy path).
+        let (tx, rx) = mpsc::channel::<SocketOut>(512);
+        drop(rx);
+        sink.attach(SocketSender { tx });
+        sink.set_broadcasting(true);
+        sink.push_frame(b"abcd");
+        assert_eq!(sink.frames_dropped(), 1);
+        assert_eq!(sink.bytes_dropped(), 4);
+
+        sink.set_muted(true);
+        sink.push_frame(b"ef");
+        assert_eq!(
+            sink.frames_dropped(),
+            1,
+            "muted frames are skipped, not counted"
+        );
+
+        sink.set_muted(false);
+        sink.detach();
+        sink.push_frame(b"ef");
+        assert_eq!(sink.frames_dropped(), 1, "detached sink is inert");
+    }
+
+    #[test]
+    fn ingest_sink_counts_accepted_bytes() {
+        let sink = IngestSink::new();
+        let (tx, rx) = mpsc::channel::<SocketOut>(512);
+        sink.attach(SocketSender { tx });
+        sink.set_broadcasting(true);
+        sink.push_frame(b"12345");
+        assert_eq!(sink.take_bytes_sent(), 5);
+        assert_eq!(sink.frames_dropped(), 0);
+        drop(rx);
+    }
 }

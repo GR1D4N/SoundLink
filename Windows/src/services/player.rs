@@ -26,6 +26,8 @@ use uuid::Uuid;
 use super::extractor::playback_headers;
 use super::http_reader::{app_error_from_io, HttpRangeReader, LiveHttpReader};
 use super::{AppError, AppResult};
+// P5: shared anti-aliased resampler (formerly a local copy in this file).
+use crate::util::resample::Resampler;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum PlaybackKind {
@@ -89,6 +91,36 @@ struct Shared {
     volume: AtomicU32,
     generation: AtomicU64,
     position: Mutex<PlayerSnapshot>,
+    /// P5: event-driven wake for the decode worker's buffer waits (replaces
+    /// the 8 ms busy-poll). The CPAL output callback signals after it drains
+    /// ring space, and `player_thread` signals on Stop/Load so a superseded
+    /// worker leaves its wait immediately instead of at the next poll tick.
+    /// `wake_ready` is the predicate (no lost wakeups); the condvar pair is
+    /// from parking_lot, already a project dependency.
+    wake_ready: Mutex<bool>,
+    wake_cv: parking_lot::Condvar,
+}
+
+impl Shared {
+    /// Non-blocking signal to any worker waiting on ring space or generation.
+    fn wake(&self) {
+        *self.wake_ready.lock() = true;
+        self.wake_cv.notify_all();
+    }
+
+    /// Waits up to `timeout` for a `wake()`, consuming the pending signal.
+    fn wait_for_wake(&self, timeout: Duration) {
+        let mut ready = self.wake_ready.lock();
+        while !*ready {
+            let outcome = self.wake_cv.wait_for(&mut ready, timeout);
+            if outcome.timed_out() && !*ready {
+                // Safety-net timeout only; the caller re-checks its own
+                // predicate (ring occupancy / generation) on return.
+                break;
+            }
+        }
+        *ready = false;
+    }
 }
 
 fn set_playing(shared: &Shared, value: bool) {
@@ -123,6 +155,8 @@ impl PlayerHandle {
             volume: AtomicU32::new(initial_volume.clamp(0.0, 1.0).to_bits()),
             generation: AtomicU64::new(0),
             position: Mutex::new(PlayerSnapshot::default()),
+            wake_ready: Mutex::new(false),
+            wake_cv: parking_lot::Condvar::new(),
         });
         let thread_shared = shared.clone();
         std::thread::Builder::new()
@@ -225,6 +259,9 @@ fn player_thread(mut rx: mpsc::UnboundedReceiver<PlayerCommand>, shared: Arc<Sha
                 shared.stop.store(false, Ordering::SeqCst);
                 shared.playing.store(false, Ordering::SeqCst);
                 shared.pause_requested.store(false, Ordering::SeqCst);
+                // P5: wake superseded workers immediately (they return at the
+                // next `superseded` check without waiting out a poll tick).
+                shared.wake();
                 ring.lock().clear();
                 {
                     let mut snapshot = shared.position.lock();
@@ -280,6 +317,9 @@ fn player_thread(mut rx: mpsc::UnboundedReceiver<PlayerCommand>, shared: Arc<Sha
                 shared.playing.store(false, Ordering::SeqCst);
                 shared.pause_requested.store(false, Ordering::SeqCst);
                 ring.lock().clear();
+                // P5: release any worker parked on a full ring; it observes
+                // `stop` and exits immediately instead of at the next poll.
+                shared.wake();
                 let mut snapshot = shared.position.lock();
                 *snapshot = PlayerSnapshot::default();
             }
@@ -374,11 +414,18 @@ where
                     return;
                 }
                 let mut buffer = ring.lock();
+                let had_samples = !buffer.is_empty();
                 for frame in data.chunks_mut(channels) {
                     for sample in frame.iter_mut() {
                         let value = buffer.pop_front().unwrap_or(0.0) * volume;
                         *sample = T::from_sample(value);
                     }
+                }
+                drop(buffer);
+                if had_samples {
+                    // P5: ring space freed — release a decode worker parked
+                    // in `wait_for_wake` instead of letting it poll.
+                    shared.wake();
                 }
             },
             error_callback,
@@ -533,7 +580,8 @@ fn decode_inner(
     } else {
         samples_per_second * 3
     };
-    let mut last_seek_check = std::time::Instant::now();
+    // P5: the old `last_seek_check` throttle tick was dead code (the seek is
+    // observed through `snapshot.seek_request` above) — removed.
     let mut last_position = start_at.max(0.0);
     // Playback state right before a seek: a track started manually
     // (`auto_play == false`) must still resume after seeking.
@@ -594,10 +642,6 @@ fn decode_inner(
                     Err(error) => log::warn!("seek to {target:.1}s failed: {error}"),
                 }
             }
-        }
-
-        if last_seek_check.elapsed() > Duration::from_millis(30) {
-            last_seek_check = std::time::Instant::now();
         }
 
         let packet = match format.next_packet() {
@@ -670,7 +714,11 @@ fn decode_inner(
                                     "Не найден аудиовыход. Подключите устройство воспроизведения.",
                                 ));
                             }
-                            std::thread::sleep(Duration::from_millis(8));
+                            // P5: sleep on the wake gate (the output callback
+                            // and Stop/Load signal it); the 100 ms timeout is
+                            // only a safety net for a missed edge, replacing
+                            // the former 8 ms busy-poll.
+                            shared.wait_for_wake(Duration::from_millis(100));
                         }
                         queue = ring.lock();
                     }
@@ -800,7 +848,9 @@ fn decode_inner(
         if queued_seconds.1 {
             break;
         }
-        std::thread::sleep(Duration::from_millis(40));
+        // P5: paced by the output callback's wake gate now; the 150 ms
+        // timeout keeps the playhead ticking even if the device stalls.
+        shared.wait_for_wake(Duration::from_millis(150));
     }
 
     if kind == PlaybackKind::Vod {
@@ -906,104 +956,5 @@ fn open_source(
             }
         }
         Ok(None)
-    }
-}
-
-struct Resampler {
-    channels_out: usize,
-    prev: Vec<f32>,
-    frac: f64,
-}
-
-impl Resampler {
-    fn new(channels_out: usize) -> Self {
-        Self {
-            channels_out,
-            prev: vec![0.0; channels_out],
-            frac: 0.0,
-        }
-    }
-
-    fn map_channels(&self, frame: &[f32], channels_in: usize) -> Vec<f32> {
-        let mut out = vec![0.0; self.channels_out];
-        if channels_in == 0 {
-            return out;
-        }
-        if self.channels_out == 1 {
-            let sum: f32 = frame.iter().take(channels_in).sum();
-            out[0] = sum / channels_in as f32;
-        } else if channels_in == 1 {
-            out[0] = frame[0];
-            if self.channels_out > 1 {
-                out[1] = frame[0];
-            }
-        } else {
-            for (index, target) in out.iter_mut().enumerate() {
-                *target = frame[index.min(channels_in - 1)];
-            }
-        }
-        out
-    }
-
-    fn process(
-        &mut self,
-        samples: &[f32],
-        channels_in: usize,
-        rate_in: u32,
-        rate_out: u32,
-        out: &mut Vec<f32>,
-    ) {
-        if channels_in == 0 || samples.is_empty() {
-            return;
-        }
-        let frames = samples.len() / channels_in;
-        if frames == 0 {
-            return;
-        }
-        if rate_in == rate_out && channels_in == self.channels_out {
-            out.extend_from_slice(samples);
-            return;
-        }
-        let step = if rate_out == 0 {
-            1.0
-        } else {
-            rate_in as f64 / rate_out as f64
-        };
-        if step >= 1.0 {
-            // Downsampling: emit at most one interpolated frame per input frame.
-            for index in 0..frames {
-                let frame = &samples[index * channels_in..(index + 1) * channels_in];
-                let current = self.map_channels(frame, channels_in);
-                self.frac += 1.0;
-                if self.frac >= step {
-                    self.frac -= step;
-                    let t = if step > 0.0 {
-                        ((self.frac / step) as f32).clamp(0.0, 1.0)
-                    } else {
-                        0.0
-                    };
-                    for ch in 0..self.channels_out {
-                        let value = self.prev[ch] * (1.0 - t) + current[ch] * t;
-                        out.push(value);
-                    }
-                }
-                self.prev = current;
-            }
-        } else {
-            // Upsampling: emit multiple interpolated frames per input frame.
-            for index in 0..frames {
-                let frame = &samples[index * channels_in..(index + 1) * channels_in];
-                let current = self.map_channels(frame, channels_in);
-                while self.frac < 1.0 {
-                    let t = self.frac as f32;
-                    for ch in 0..self.channels_out {
-                        out.push(self.prev[ch] * (1.0 - t) + current[ch] * t);
-                    }
-                    self.frac += step;
-                }
-                self.frac -= 1.0;
-                self.prev = current;
-            }
-        }
     }
 }

@@ -45,7 +45,11 @@ fn main() -> eframe::Result<()> {
     let net = net::Net::new(handle.clone(), event_tx.clone());
 
     let (capture_tx, mut capture_rx) = unbounded_channel();
-    let capture = services::capture::CaptureHandle::spawn(capture_tx);
+    // P5: the encoder thread hands ADTS frames to the ingest socket through
+    // this shared sink, so audio bytes never traverse the UI event channel.
+    // `App::new` installs the same Arc into `StreamsState`.
+    let ingest_sink = std::sync::Arc::new(streams::IngestSink::new());
+    let capture = services::capture::CaptureHandle::spawn(capture_tx, ingest_sink.clone());
     let capture_events = event_tx.clone();
     handle.spawn(async move {
         while let Some(event) = capture_rx.recv().await {
@@ -72,7 +76,7 @@ fn main() -> eframe::Result<()> {
         })
         .collect();
 
-    let app = app::App::new(net, event_rx, player, capture, startup_links);
+    let app = app::App::new(net, event_rx, player, capture, ingest_sink, startup_links);
 
     let mut viewport = egui::ViewportBuilder::default()
         .with_title("SoundLink")

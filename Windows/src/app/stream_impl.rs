@@ -312,10 +312,10 @@ impl App {
         if source.is_none() {
             self.streams.selected_source_id = self.streams.sources.first().map(|s| s.id.clone());
         }
-        self.streams.is_muted = false;
-        self.streams.bytes_sent = 0;
-        self.streams.frames_dropped = 0;
-        self.streams.bytes_dropped = 0;
+        // P5: mute/broadcasting gates and the byte/drop counters moved into
+        // the atomic `IngestSink` the encoder thread reads directly.
+        self.streams.set_muted(false);
+        self.streams.reset_ingest_stats();
         self.streams.bitrate_kbps = 0;
         self.streams.is_switching_source = true;
         self.streams.is_capturing = false;
@@ -328,8 +328,11 @@ impl App {
         self.streams.ingest_generation = self.streams.ingest_generation.wrapping_add(1);
         let generation = self.streams.ingest_generation;
         let sender = streams::spawn_socket(&self.net, saved, SocketMode::Ingest, generation);
-        self.streams.ingest_tx = Some(sender);
-        self.streams.is_broadcasting = false;
+        // The encoder thread gets the same bounded queue the UI used to pump
+        // frames into; the UI keeps its clone only for text (`keepalive`,
+        // `reset`) messages.
+        self.streams.attach_ingest(sender);
+        self.streams.set_broadcasting(false);
         self.streams.ingest_reconnect_at = None;
     }
 
@@ -353,15 +356,18 @@ impl App {
             self.streams.is_monitoring = false;
             self.streams.is_capturing = false;
             self.streams.is_switching_source = false;
-            self.streams.ingest_tx = None;
+            // P5: clear the ingest sender on the UI side and detach it from
+            // the encoder sink in one step; stale encoder frames (there are
+            // none after the join in `Session::drop`, but a racing last frame
+            // is harmless) are counted as drops, never sent.
+            self.streams.clear_ingest();
             self.streams.ingest_generation = self.streams.ingest_generation.wrapping_add(1);
             self.streams.ingest_reconnect_at = None;
-            self.streams.is_broadcasting = false;
-            self.streams.is_muted = false;
+            self.streams.set_broadcasting(false);
+            self.streams.set_muted(false);
             self.streams.level = 0.0;
             self.streams.bitrate_kbps = 0;
-            self.streams.frames_dropped = 0;
-            self.streams.bytes_dropped = 0;
+            self.streams.reset_ingest_stats();
             if self.streams.active_id.is_none() {
                 self.streams.close_chat();
             }
@@ -403,7 +409,7 @@ impl App {
     }
 
     pub fn toggle_stream_mute(&mut self) {
-        self.streams.is_muted = !self.streams.is_muted;
+        self.streams.set_muted(!self.streams.is_muted);
     }
 
     pub fn toggle_stream_monitoring(&mut self) {
@@ -429,6 +435,10 @@ impl App {
         if self.streams.control_id.is_none() {
             return;
         }
+        // Reset tail: the ingest-side decoder is told to discard its history,
+        // and the capture restart rebuilds the ring + FIR/resampler state
+        // (`capture_thread` drops the old `Session`, joining its encoder
+        // thread before the new session starts — P5).
         if let Some(sender) = &self.streams.ingest_tx {
             sender.text(json!({"type": "reset"}));
         }
@@ -447,22 +457,6 @@ impl App {
             }
             CaptureEvent::Level(level) => {
                 self.streams.level = level as f64;
-            }
-            CaptureEvent::Data(data) => {
-                if self.streams.is_broadcasting && !self.streams.is_muted {
-                    if let Some(sender) = &self.streams.ingest_tx {
-                        let len = data.len() as u64;
-                        if sender.binary(data.clone()) {
-                            self.streams.bytes_sent += len;
-                        } else {
-                            // Bounded uplink queue is full: the frame is
-                            // dropped. Count it so the UI can surface
-                            // degraded capture.
-                            self.streams.frames_dropped += 1;
-                            self.streams.bytes_dropped += len;
-                        }
-                    }
-                }
             }
             CaptureEvent::Error(message) => {
                 self.streams.is_capturing = false;
@@ -483,6 +477,11 @@ impl App {
     // -----------------------------------------------------------------------
 
     fn connect_chat(&mut self, saved: &SavedStream) {
+        // §2.2: every `connect_chat` call is user-initiated (join, login,
+        // manual reconnect) — the suppressed auto-reconnect never reaches it
+        // while kicked — so a fresh socket clears the kick state and notices.
+        self.streams.chat_kicked = false;
+        self.streams.chat_error = None;
         self.streams.chat_generation = self.streams.chat_generation.wrapping_add(1);
         let generation = self.streams.chat_generation;
         let socket_token = if saved.is_host() && self.streams.active_id.is_none() {
@@ -514,6 +513,7 @@ impl App {
         mode: SocketMode,
         connected: bool,
         reason: Option<String>,
+        close_code: Option<u16>,
     ) {
         match mode {
             SocketMode::Chat => {
@@ -525,9 +525,29 @@ impl App {
                     self.streams.chat_reconnect_attempts = 0;
                     self.streams.chat_reconnect_at = None;
                     self.streams.chat_backoff_warned = false;
+                    // A live socket makes stale notices/cooldowns moot.
+                    self.streams.chat_error = None;
+                    self.streams.chat_retry_at = None;
+                    self.streams.chat_retry_label = None;
                 } else {
                     self.streams.connection = StreamConnection::Offline;
                     self.streams.chat_tx = None;
+                    // §2.2: close 1008 (`chat_spam`) is a policy kick, not a
+                    // network drop — no automatic reconnect until the user
+                    // asks; the banner states it.
+                    if close_code == Some(crate::streams::CHAT_KICK_CLOSE)
+                        || self.streams.chat_kicked
+                    {
+                        self.streams.chat_kicked = true;
+                        self.streams.chat_reconnect_at = None;
+                        if self.streams.chat_error.is_none() {
+                            self.streams.chat_error = Some(
+                                "Временный бан за спам: чат отключён, переподключение вручную"
+                                    .into(),
+                            );
+                        }
+                        return;
+                    }
                     if let Some(reason) = reason {
                         if self.streams.last_error.is_none() {
                             self.streams.last_error = Some(reason.clone());
@@ -537,7 +557,8 @@ impl App {
                     if self.streams.current_stream().is_some() {
                         // Exponential backoff capped at 60s. Retries keep
                         // going while a stream is open — reaching the cap is
-                        // only a warning, never a dead end.
+                        // only a warning, never a dead end. Network drops
+                        // stay on this policy; kicks never reach it (above).
                         self.streams.chat_reconnect_attempts =
                             self.streams.chat_reconnect_attempts.saturating_add(1);
                         let attempt = self.streams.chat_reconnect_attempts;
@@ -559,12 +580,15 @@ impl App {
                     return;
                 }
                 if connected {
-                    self.streams.is_broadcasting = true;
+                    self.streams.set_broadcasting(true);
                     self.streams.live = true;
                     self.streams.ingest_reconnect_at = None;
                     self.streams.ingest_keepalive = Instant::now();
                 } else {
-                    self.streams.is_broadcasting = false;
+                    // Frames arriving between now and the reconnect are gated
+                    // off by the sink; the encoder thread keeps pumping the
+                    // level meter meanwhile.
+                    self.streams.set_broadcasting(false);
                     if self.streams.control_id.is_some() {
                         self.streams.ingest_reconnect_at =
                             Some(Instant::now() + Duration::from_secs(5));
@@ -596,7 +620,7 @@ impl App {
                         self.show_toast(message, true);
                     }
                 }
-                self.streams.is_broadcasting = false;
+                self.streams.set_broadcasting(false);
                 self.streams.ingest_reconnect_at = Some(Instant::now() + Duration::from_secs(5));
             }
             "ended" => {
@@ -694,11 +718,29 @@ impl App {
                 self.handle_stream_ended(reason);
             }
             "error" => {
-                if value.get("code").and_then(|v| v.as_str()) == Some("login_required") {
-                    self.streams.login_error = Some("Сначала войдите в чат".into());
-                } else if let Some(message) = value.get("message").and_then(|v| v.as_str()) {
-                    if !message.is_empty() {
-                        self.show_toast(message, true);
+                let code = value.get("code").and_then(|v| v.as_str()).unwrap_or("");
+                let retry_after = value.get("retryAfter").and_then(|v| v.as_u64());
+                match code {
+                    // §2.2 client policy — one implementation shared with the
+                    // REST fallback (`apply_chat_policy`).
+                    "chat_too_long" | "rate_limited" | "chat_muted" | "chat_kicked" => {
+                        self.streams.apply_chat_policy(code, retry_after);
+                        if code == "chat_kicked" {
+                            // The server follows up with close 1008; the
+                            // socket state handler keeps the banner and
+                            // suppresses the auto-reconnect.
+                            self.streams.chat_tx = None;
+                        }
+                    }
+                    "login_required" => {
+                        self.streams.login_error = Some("Сначала войдите в чат".into());
+                    }
+                    _ => {
+                        if let Some(message) = value.get("message").and_then(|v| v.as_str()) {
+                            if !message.is_empty() {
+                                self.show_toast(message, true);
+                            }
+                        }
                     }
                 }
             }
@@ -721,9 +763,9 @@ impl App {
             self.streams.is_monitoring = false;
             self.streams.is_capturing = false;
             self.streams.is_switching_source = false;
-            self.streams.ingest_tx = None;
+            self.streams.clear_ingest();
             self.streams.ingest_reconnect_at = None;
-            self.streams.is_broadcasting = false;
+            self.streams.set_broadcasting(false);
             self.streams.control_id = None;
             self.ui.sheet = Sheet::None;
         }
@@ -792,6 +834,28 @@ impl App {
         let Some(stream) = self.streams.current_stream().cloned() else {
             return;
         };
+        // §2.2 client policy: after a kick nothing may be sent until the user
+        // presses manual reconnect; during a cooldown the send button is
+        // already disabled, this closes the Enter-key path.
+        if self.streams.chat_kicked {
+            return;
+        }
+        if let Some(until) = self.streams.chat_retry_at {
+            if Instant::now() < until {
+                return;
+            }
+            self.streams.chat_retry_at = None;
+            self.streams.chat_retry_label = None;
+        }
+        // Hard input limit — mirrors the server's SL_CHAT_MAX_RUNES=1000.
+        if value.chars().count() > crate::streams::CHAT_MAX_CHARS {
+            self.streams.chat_error = Some(format!(
+                "Сообщение длиннее {} символов — сократите его",
+                crate::streams::CHAT_MAX_CHARS
+            ));
+            return;
+        }
+        self.streams.chat_error = None;
         let token = if self.streams.active_id.is_none() && self.streams.control_id.is_some() {
             stream.host_token.clone()
         } else {
@@ -815,9 +879,38 @@ impl App {
             let result = streams::send_chat_rest(&net, &stream, &token, &value).await;
             net.ui(move |app| match result {
                 Ok(message) => app.streams.append_chat(message),
-                Err(error) => app.show_toast(error.message, true),
+                // The REST transport enforces the same policy (§2.1): classify
+                // chat error codes like the WS frames do; anything else stays
+                // a toast.
+                Err(error) => match error.code.as_deref() {
+                    Some(code)
+                        if matches!(
+                            code,
+                            "chat_too_long" | "rate_limited" | "chat_muted" | "chat_kicked"
+                        ) =>
+                    {
+                        app.streams.apply_chat_policy(code, error.retry_after_ms);
+                    }
+                    _ => app.show_toast(error.message, true),
+                },
             });
         });
+    }
+
+    /// §2.2: manual chat reconnect after a spam kick (close 1008). Clears the
+    /// kicked state and banners, then connects through the normal path; plain
+    /// network drops never need this (their backoff stays automatic).
+    pub fn reconnect_chat(&mut self) {
+        let Some(stream) = self.streams.current_stream().cloned() else {
+            return;
+        };
+        self.streams.chat_kicked = false;
+        self.streams.chat_error = None;
+        self.streams.chat_retry_at = None;
+        self.streams.chat_retry_label = None;
+        self.streams.chat_reconnect_attempts = 0;
+        self.streams.chat_reconnect_at = None;
+        self.connect_chat(&stream);
     }
 
     pub fn delete_stream_chat_message(&mut self, message_id: String) {
@@ -877,11 +970,24 @@ impl App {
     }
 
     pub fn tick_streams(&mut self, now: Instant) {
-        // Bitrate once a second.
+        // Bitrate/drop readout once a second. P5: the counters are atomics on
+        // the ingest sink, updated by the encoder thread as frames go into
+        // the bounded queue — the UI only samples them for display.
         if now.duration_since(self.streams.last_bitrate_tick) >= Duration::from_secs(1) {
             self.streams.last_bitrate_tick = now;
-            self.streams.bitrate_kbps = (self.streams.bytes_sent * 8 / 1000) as i64;
-            self.streams.bytes_sent = 0;
+            let bytes = self.streams.ingest.take_bytes_sent();
+            self.streams.bitrate_kbps = (bytes * 8 / 1000) as i64;
+            self.streams.frames_dropped = self.streams.ingest.frames_dropped();
+            self.streams.bytes_dropped = self.streams.ingest.bytes_dropped();
+        }
+
+        // §2.2: expire the send cooldown; the countdown line disappears with
+        // the flag (the repaint cadence is gated on it in `App::update`).
+        if let Some(until) = self.streams.chat_retry_at {
+            if now >= until {
+                self.streams.chat_retry_at = None;
+                self.streams.chat_retry_label = None;
+            }
         }
 
         if self.streams.is_broadcasting
@@ -904,7 +1010,10 @@ impl App {
             }
         }
 
-        if self.streams.connection == StreamConnection::Offline {
+        // Kicked for spam (§2.2): no automatic chat reconnect — only the
+        // manual button clears `chat_kicked`. Network drops keep arriving
+        // through `stream_socket_state` with its exponential backoff.
+        if !self.streams.chat_kicked && self.streams.connection == StreamConnection::Offline {
             if let Some(at) = self.streams.chat_reconnect_at {
                 if now >= at {
                     self.streams.chat_reconnect_at = None;

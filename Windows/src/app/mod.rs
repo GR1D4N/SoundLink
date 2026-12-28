@@ -292,6 +292,7 @@ impl App {
         events: UnboundedReceiver<Event>,
         player: PlayerHandle,
         capture: CaptureHandle,
+        ingest_sink: std::sync::Arc<crate::streams::IngestSink>,
         startup_links: Vec<String>,
     ) -> Self {
         paths::ensure_directories();
@@ -343,6 +344,10 @@ impl App {
             titlebar_styled: false,
             dev: dev::DevState::new(),
         };
+        // P5: the capture encoder thread was given this exact sink in
+        // `main()`; `StreamsState::new` could not know it, so the Arcs are
+        // unified here before any broadcast can start.
+        app.streams.ingest = ingest_sink;
         app.player.set_volume(app.volume as f32);
         if let Some(notice) = app.streams.startup_notice.take() {
             app.show_toast(notice, true);
@@ -1736,6 +1741,8 @@ impl App {
             || self.streams.is_switching_source
             || self.streams.connection == StreamConnection::Connecting
             || self.streams.chat_reconnect_at.is_some()
+            // §2.2: the cooldown countdown under the chat input repaints.
+            || self.streams.chat_retry_at.is_some()
             || self.streams.ingest_reconnect_at.is_some();
         ctx.request_repaint_after(Duration::from_millis(if busy { 33 } else { 250 }));
     }
@@ -2024,6 +2031,13 @@ impl App {
 
     /// Best-effort DELETE of the broadcaster's stream room on quit, so listeners
     /// see it end immediately instead of waiting for the ingest timeout.
+    ///
+    /// P5: the blocking HTTP call used to run on the UI thread inside
+    /// `on_exit`, freezing the window for up to the client timeout. Local
+    /// state is torn down synchronously (capture stop, sink detach, saved-list
+    /// removal — the save is flushed by `flush_on_exit` afterwards), and the
+    /// DELETE itself runs on a detached thread with a hard 2 s budget. The UI
+    /// exits without waiting; the request is best-effort by construction.
     fn terminate_host_broadcast(&mut self) {
         let Some(stream) = self.streams.control_stream().cloned() else {
             return;
@@ -2033,12 +2047,24 @@ impl App {
         };
         self.capture.stop();
         self.capture.set_monitoring(false);
-        if let Ok(client) = reqwest::blocking::Client::builder()
-            .timeout(Duration::from_secs(2))
-            .build()
-        {
-            let url = format!("{}/api/v1/streams/{}", stream.base(), stream.id);
-            let _ = client.delete(url).bearer_auth(token).send();
+        self.streams.set_broadcasting(false);
+        self.streams.clear_ingest();
+        let url = format!("{}/api/v1/streams/{}", stream.base(), stream.id);
+        let detached = std::thread::Builder::new()
+            .name("soundlink-exit-stop".into())
+            .spawn(move || {
+                // `reqwest::blocking` brings its own tiny runtime; the 2 s
+                // request timeout is the overall budget. If the process dies
+                // first, the server's ingest grace handles it.
+                if let Ok(client) = reqwest::blocking::Client::builder()
+                    .timeout(Duration::from_secs(2))
+                    .build()
+                {
+                    let _ = client.delete(&url).bearer_auth(token).send();
+                }
+            });
+        if detached.is_err() {
+            log::warn!("could not spawn the detached stream-stop request");
         }
         self.streams.remove_saved(&stream.id);
     }

@@ -19,7 +19,10 @@ impl Net {
         let mut headers = reqwest::header::HeaderMap::new();
         headers.insert(
             reqwest::header::USER_AGENT,
-            reqwest::header::HeaderValue::from_static("SoundLink/1.0.0"),
+            reqwest::header::HeaderValue::from_static(concat!(
+                "SoundLink/",
+                env!("CARGO_PKG_VERSION")
+            )),
         );
         // General-purpose client for API/WS-adjacent requests. File downloads
         // use their own blocking clients in services (with bespoke read

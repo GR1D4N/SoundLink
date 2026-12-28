@@ -1,8 +1,10 @@
 //! Content area: library list, room queue and live-stream chat.
 
+use std::time::Instant;
+
 use egui::{
-    Align, Color32, Frame, Id, Layout, Margin, Pos2, Rect, RichText, ScrollArea, Sense, Stroke,
-    TextEdit, Ui, UiBuilder, Vec2,
+    Align, Align2, Color32, Frame, Id, Layout, Margin, Pos2, Rect, RichText, ScrollArea, Sense,
+    Stroke, TextEdit, Ui, UiBuilder, Vec2,
 };
 
 use super::icons::{self, Icon};
@@ -1153,6 +1155,8 @@ pub fn chat_panel(app: &mut App, ui: &mut Ui, rect: Rect, control: bool) {
 }
 
 fn stream_chat(app: &mut App, ui: &mut Ui, rect: Rect, control: bool) {
+    use crate::streams::{CHAT_COUNTER_VISIBLE_FROM, CHAT_MAX_CHARS};
+
     // Render only the newest 150 messages: the stored log holds up to 400 and
     // cloning + laying all of them out every frame is wasted work — older
     // messages are unreachable above the stick-to-bottom viewport anyway.
@@ -1166,7 +1170,41 @@ fn stream_chat(app: &mut App, ui: &mut Ui, rect: Rect, control: bool) {
         .map(|m| m.id.clone())
         .collect();
 
-    let input_height = 58.0;
+    // §2.2 (P5): a strip under the input carries the kick banner, the send
+    // cooldown countdown and the length counter; it appears with reserved
+    // space so the input never jumps.
+    let kicked = app.streams.chat_kicked;
+    let now = Instant::now();
+    let cooldown_secs = app
+        .streams
+        .chat_retry_at
+        .map(|until| Some(until.saturating_duration_since(now).as_secs_f64().ceil() as i64))
+        .unwrap_or(None);
+    let notice: Option<(String, egui::Color32)> = if kicked {
+        Some((
+            app.streams
+                .chat_error
+                .clone()
+                .unwrap_or_else(|| "Временный бан за спам: чат отключён".to_string()),
+            Theme::DANGER,
+        ))
+    } else if let Some(secs) = cooldown_secs {
+        let label = app
+            .streams
+            .chat_retry_label
+            .clone()
+            .unwrap_or_else(|| "Слишком часто".to_string());
+        Some((
+            format!("{label} — попробуйте через {secs} c"),
+            Theme::DANGER,
+        ))
+    } else if let Some(error) = app.streams.chat_error.clone() {
+        Some((error, Theme::DANGER))
+    } else {
+        None
+    };
+    let strip_height = if notice.is_some() { 18.0 } else { 0.0 };
+    let input_height = 58.0 + strip_height;
     let list_rect = Rect::from_min_max(
         Pos2::new(rect.left(), rect.top()),
         Pos2::new(rect.right(), rect.bottom() - input_height),
@@ -1205,10 +1243,17 @@ fn stream_chat(app: &mut App, ui: &mut Ui, rect: Rect, control: bool) {
             ui.add_space(4.0);
         });
 
-    // Input row.
+    // Input row (lifted by the notice strip when one is shown).
+    let strip_rect = Rect::from_min_max(
+        Pos2::new(
+            rect.left() + 20.0,
+            rect.bottom() - 10.0 - strip_height + 2.0,
+        ),
+        Pos2::new(rect.right() - 20.0, rect.bottom() - 8.0),
+    );
     let input_rect = Rect::from_min_max(
         Pos2::new(rect.left() + 20.0, rect.bottom() - input_height + 2.0),
-        Pos2::new(rect.right() - 20.0, rect.bottom() - 10.0),
+        Pos2::new(rect.right() - 20.0, strip_rect.top() - 2.0),
     );
     let focused = if control {
         app.ui.control_chat_focus
@@ -1262,12 +1307,24 @@ fn stream_chat(app: &mut App, ui: &mut Ui, rect: Rect, control: bool) {
         response.request_focus();
         app.ui.chat_focus = false;
     }
+    // §2.2: hard input limit of 1000 characters (matches the server's
+    // SL_CHAT_MAX_RUNES). Paste beyond the limit is truncated on the spot,
+    // so a rejected send is impossible from this client.
+    let mut draft_chars = draft.chars().count();
+    if draft_chars > CHAT_MAX_CHARS {
+        let kept: String = draft.chars().take(CHAT_MAX_CHARS).collect();
+        draft_chars = kept.chars().count();
+        *draft = kept;
+    }
     let enter = response.lost_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter));
     let empty = if control {
         app.ui.control_chat_draft.trim().is_empty()
     } else {
         app.ui.stream_chat_draft.trim().is_empty()
     };
+    // Send-disabled while a cooldown runs or after a kick (until the manual
+    // reconnect button clears it).
+    let locked = kicked || cooldown_secs.is_some();
     let send_rect = Rect::from_center_size(
         Pos2::new(inner.right() - 10.0, inner.center().y),
         Vec2::splat(24.0),
@@ -1277,14 +1334,14 @@ fn stream_chat(app: &mut App, ui: &mut Ui, rect: Rect, control: bool) {
         ui.painter(),
         send_rect,
         Icon::ArrowUpCircle,
-        if empty {
+        if empty || locked {
             Theme::TEXT_TERTIARY
         } else {
             Theme::ACCENT
         },
         1.2,
     );
-    if (send.clicked() || enter) && !empty {
+    if (send.clicked() || enter) && !empty && !locked {
         let text = if control {
             std::mem::take(&mut app.ui.control_chat_draft)
         } else {
@@ -1295,6 +1352,72 @@ fn stream_chat(app: &mut App, ui: &mut Ui, rect: Rect, control: bool) {
             ui.ctx().memory_mut(|m| m.request_focus(response.id));
         }
     }
+
+    // Notice strip: kick banner (+ manual reconnect), cooldown countdown,
+    // server error line, and the length counter near the limit.
+    if strip_height > 0.0 {
+        if let Some((text, color)) = notice.as_ref() {
+            ui.painter().text(
+                strip_rect.left_center(),
+                Align2::LEFT_CENTER,
+                content_truncate(text, 64),
+                Theme::font(11.5),
+                *color,
+            );
+        }
+        if kicked {
+            let button_rect = Rect::from_min_size(
+                Pos2::new(strip_rect.right() - 150.0, strip_rect.center().y - 9.0),
+                Vec2::new(150.0, 18.0),
+            );
+            let button = ui.interact(
+                button_rect,
+                Id::new(if control {
+                    "control-chat-kick-reconnect"
+                } else {
+                    "stream-chat-kick-reconnect"
+                }),
+                Sense::click(),
+            );
+            ui.painter().text(
+                button_rect.right_center(),
+                Align2::RIGHT_CENTER,
+                "Переподключить чат",
+                Theme::font(11.5),
+                if button.hovered() {
+                    Theme::ACCENT
+                } else {
+                    Theme::TEXT_SECONDARY
+                },
+            );
+            if button.clicked() {
+                app.reconnect_chat();
+            }
+        }
+    }
+    // Counter appears as the draft approaches the hard limit.
+    if draft_chars >= CHAT_COUNTER_VISIBLE_FROM {
+        ui.painter().text(
+            Pos2::new(inner.right() - 34.0, inner.center().y),
+            Align2::RIGHT_CENTER,
+            format!("{draft_chars}/{CHAT_MAX_CHARS}"),
+            Theme::mono(10.0),
+            if draft_chars >= CHAT_MAX_CHARS {
+                Theme::DANGER
+            } else {
+                Theme::TEXT_TERTIARY
+            },
+        );
+    }
+}
+
+/// One-line truncation for the notice strip (keeps the paint path cheap).
+fn content_truncate(text: &str, max_chars: usize) -> String {
+    let mut out: String = text.chars().take(max_chars).collect();
+    if out.chars().count() < text.chars().count() {
+        out.push('…');
+    }
+    out
 }
 
 fn chat_row(app: &mut App, ui: &mut Ui, message: &StreamChatMessage, own: bool, control: bool) {

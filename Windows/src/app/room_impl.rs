@@ -363,9 +363,17 @@ impl App {
         }
     }
 
-    fn room_send_raw(&self, value: Value) {
-        if let Some(sender) = &self.rooms.ws_tx {
-            let _ = sender.send(value);
+    fn room_send_raw(&mut self, value: Value) {
+        // P5: bounded outbox (256). A rejected message means the writer task
+        // is behind or gone — mark the connection stale, drop the socket and
+        // let the regular reconnect policy take over (this mirrors the server
+        // kicking slow clients rather than buffering without a bound).
+        let had_socket = self.rooms.ws_tx.is_some();
+        let outcome = self.rooms.ws_tx.as_ref().map(|outbox| outbox.send(value));
+        if had_socket && matches!(outcome, Some(rooms::OutboxEvent::Stale)) {
+            self.room_force_disconnect(
+                "Сервер комнаты не успевает получать сообщения — переподключаемся",
+            );
         }
     }
 

@@ -36,7 +36,7 @@ const LIVE_READ_TIMEOUT: Duration = Duration::from_secs(25);
 /// always capped by `CONNECT_TIMEOUT`.
 pub fn blocking_client(read_timeout: Option<Duration>) -> AppResult<Client> {
     let mut builder = Client::builder()
-        .user_agent("SoundLink/1.0.0")
+        .user_agent(concat!("SoundLink/", env!("CARGO_PKG_VERSION")))
         .connect_timeout(CONNECT_TIMEOUT)
         .redirect(reqwest::redirect::Policy::limited(10));
     if let Some(read_timeout) = read_timeout {
@@ -140,6 +140,8 @@ fn status_error(status: u16) -> AppError {
         message,
         http_status: Some(status),
         retryable,
+        code: None,
+        retry_after_ms: None,
     }
 }
 

@@ -6,7 +6,7 @@ use std::path::PathBuf;
 use std::sync::OnceLock;
 
 pub const APP_NAME: &str = "SoundLink";
-pub const APP_VERSION: &str = "1.0.0";
+pub const APP_VERSION: &str = env!("CARGO_PKG_VERSION");
 
 static SUPPORT_DIR: OnceLock<PathBuf> = OnceLock::new();
 
