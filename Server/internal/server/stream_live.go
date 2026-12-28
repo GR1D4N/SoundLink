@@ -271,6 +271,14 @@ func (h *liveHub) handleLive(w http.ResponseWriter, r *http.Request) {
 		http.Error(w, "audio not ready", http.StatusConflict)
 		return
 	}
+	// Fan-out cap (plan §2.1): refuse new listeners before subscribing so a
+	// viral stream cannot pile up unbounded per-listener buffers. 0 = unlimited.
+	// listeners_full + Retry-After: 10 lets clients back off politely.
+	if lim := h.srv.cfg.MaxLiveListeners; lim > 0 && h.count(id) >= lim {
+		w.Header().Set("Retry-After", "10")
+		writeErr(w, http.StatusServiceUnavailable, "listeners_full", "Слишком много слушателей, попробуйте позже")
+		return
+	}
 	tail, sub, count, ok := h.subscribe(id)
 	if !ok {
 		http.Error(w, "stream is not live", http.StatusConflict)

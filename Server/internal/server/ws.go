@@ -25,14 +25,27 @@ type Hub struct {
 	srv      *Server
 	mu       sync.Mutex
 	clients  map[string]map[*client]struct{} // roomID -> connections
+	pending  map[string]*pendingBroadcast    // roomID -> coalescing state (mu)
 	nextID   atomic.Int64
 	upgrader websocket.Upgrader
+}
+
+// pendingBroadcast is the per-room coalescing tracker for state/queue
+// broadcasts. timer != nil means a collapse window is open: mutations landing
+// inside it only set the need-flags, and one combined snapshot pair is pushed
+// when the timer fires. The first mutation of an idle room is sent immediately
+// (humans feel the latency), so playback state arrives without a window delay.
+type pendingBroadcast struct {
+	needState bool
+	needQueue bool
+	timer     *time.Timer
 }
 
 func newHub(s *Server) *Hub {
 	return &Hub{
 		srv:     s,
 		clients: map[string]map[*client]struct{}{},
+		pending: map[string]*pendingBroadcast{},
 		upgrader: websocket.Upgrader{
 			ReadBufferSize:  4096,
 			WriteBufferSize: 64 << 10,
@@ -141,6 +154,13 @@ func (h *Hub) closeRoom(roomID string) {
 	h.mu.Lock()
 	clients := h.clients[roomID]
 	delete(h.clients, roomID)
+	// A deleted room must not keep a collapse window (or its tracker) alive.
+	if p := h.pending[roomID]; p != nil {
+		if p.timer != nil {
+			p.timer.Stop()
+		}
+		delete(h.pending, roomID)
+	}
 	h.mu.Unlock()
 	for c := range clients {
 		c.writeJSON(map[string]any{"type": "error", "code": "room_deleted", "message": "Комната удалена"})
@@ -154,15 +174,100 @@ func (h *Hub) closeRoom(roomID string) {
 func (h *Hub) broadcastState(rm *room.Room) {
 	// Playback just moved: warm the current and next streams while the
 	// clients are still reading the state, so their first byte request hits a
-	// ready source instead of starting yt-dlp.
+	// ready source instead of starting yt-dlp. This is a per-event side
+	// effect, so it runs at hook time even when the frame itself collapses.
 	h.srv.prewarmPlayback(rm)
-	msg := h.srv.statePayload(rm)
-	msg["type"] = "state"
-	h.push(rm.ID(), msg)
+	h.scheduleBroadcast(rm, true)
 }
 
 // broadcastQueue is the room.Manager.OnQueue hook: push the full queue snapshot.
 func (h *Hub) broadcastQueue(rm *room.Room) {
+	h.scheduleBroadcast(rm, false)
+}
+
+// scheduleBroadcast delivers one mutation frame under the room's coalescing
+// window (cfg.BroadcastCoalesce; 0 disables collapsing entirely). Leading-edge
+// semantics: the first mutation after an idle period is pushed synchronously,
+// later ones inside the window only mark the room dirty — the collapse message
+// is built at timer-fire time, so it always carries the freshest snapshot
+// (queueRev/revision monotonicity is preserved because payloads are snapshots
+// and clients ignore stale revs).
+func (h *Hub) scheduleBroadcast(rm *room.Room, state bool) {
+	window := h.srv.cfg.BroadcastCoalesce
+	id := rm.ID()
+	if window > 0 {
+		h.mu.Lock()
+		p := h.pending[id]
+		if p == nil {
+			p = &pendingBroadcast{}
+			h.pending[id] = p
+		}
+		if p.timer != nil {
+			// Window already open: collapse into the fire-time snapshot.
+			if state {
+				p.needState = true
+			} else {
+				p.needQueue = true
+			}
+			h.mu.Unlock()
+			return
+		}
+		// Leading edge: send now, then open the collapse window.
+		p.timer = time.AfterFunc(window, func() { h.flushBroadcast(id) })
+		h.mu.Unlock()
+	}
+	h.pushSnapshot(rm, state)
+}
+
+// flushBroadcast closes a room's collapse window and pushes the combined
+// snapshots that piled up inside it.
+func (h *Hub) flushBroadcast(roomID string) {
+	h.mu.Lock()
+	p := h.pending[roomID]
+	if p == nil {
+		h.mu.Unlock()
+		return
+	}
+	needState, needQueue := p.needState, p.needQueue
+	p.needState, p.needQueue = false, false
+	p.timer = nil
+	if !needState && !needQueue {
+		delete(h.pending, roomID)
+	}
+	h.mu.Unlock()
+	if !needState && !needQueue {
+		return // window closed without follow-up mutations: nothing to flush
+	}
+	rm, ok := h.srv.mgr.Get(roomID)
+	if !ok {
+		// Room deleted mid-window: its pending frames die with it.
+		h.mu.Lock()
+		if q := h.pending[roomID]; q != nil && q.timer == nil {
+			delete(h.pending, roomID)
+		}
+		h.mu.Unlock()
+		return
+	}
+	// queue before state: clients must apply the new track list before the
+	// playhead carried by `state` (see room.AddTracks).
+	if needQueue {
+		h.pushSnapshot(rm, false)
+	}
+	if needState {
+		h.pushSnapshot(rm, true)
+	}
+}
+
+// pushSnapshot builds and fans out a fresh `state` (state=true) or `queue`
+// payload for the room. The snapshot is taken here — i.e. at delivery time,
+// not at hook time.
+func (h *Hub) pushSnapshot(rm *room.Room, state bool) {
+	if state {
+		msg := h.srv.statePayload(rm)
+		msg["type"] = "state"
+		h.push(rm.ID(), msg)
+		return
+	}
 	msg := h.srv.queuePayload(rm)
 	msg["type"] = "queue"
 	h.push(rm.ID(), msg)

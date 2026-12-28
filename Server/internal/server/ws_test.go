@@ -297,3 +297,195 @@ func TestWebSocketAddURLRejectsPrivateSources(t *testing.T) {
 		t.Fatalf("allowed addURL: %+v", ack)
 	}
 }
+
+// ------------------------------------------------------ broadcast coalescing --
+
+// wsFrame is a captured state/queue broadcast in receive order.
+type wsFrame struct {
+	kind string
+	msg  map[string]any
+}
+
+func kinds(frames []wsFrame) []string {
+	out := make([]string, 0, len(frames))
+	for _, f := range frames {
+		out = append(out, f.kind)
+	}
+	return out
+}
+
+// readBroadcasts collects `state`/`queue` frames until one carries revision >=
+// wantRev — the coalescing timer guarantees that frame arrives. Frames at or
+// below the revision floors are leftovers of pre-burst collapse windows (the
+// stale snapshots clients discard anyway) and are ignored. Deliberately no
+// read deadline may expire: gorilla treats a timeout as terminal for the
+// connection, so tests terminate on content, never on silence.
+func readBroadcasts(t *testing.T, conn *websocket.Conn, floorRev, floorQRev, wantRev float64, limit time.Duration) []wsFrame {
+	t.Helper()
+	deadline := time.Now().Add(limit)
+	var out []wsFrame
+	for {
+		left := time.Until(deadline)
+		if left <= 0 {
+			t.Fatalf("timeout waiting for state revision >= %v, got frames %v", wantRev, kinds(out))
+		}
+		_ = conn.SetReadDeadline(time.Now().Add(left))
+		_, data, err := conn.ReadMessage()
+		if err != nil {
+			t.Fatalf("reading broadcasts: %v", err)
+		}
+		var m map[string]any
+		if json.Unmarshal(data, &m) != nil {
+			continue
+		}
+		switch m["type"] {
+		case "state":
+			if rev, _ := m["revision"].(float64); rev > floorRev {
+				out = append(out, wsFrame{kind: "state", msg: m})
+				if rev >= wantRev {
+					return out
+				}
+			}
+		case "queue":
+			if q, _ := m["queueRev"].(float64); q > floorQRev {
+				out = append(out, wsFrame{kind: "queue", msg: m})
+			}
+		}
+	}
+}
+
+// setupCoalescedRoom creates a collaborative room with BroadcastCoalesce=
+// window, adds one track and pauses it (the pre-burst mutations), then joins
+// as guest. With a positive window it also waits for that pre-burst window to
+// close, so the burst starts on an idle hub and the returned revision floors
+// only mask pre-burst frames.
+func setupCoalescedRoom(t *testing.T, window time.Duration) (*testEnv, string, string, *websocket.Conn, float64, float64) {
+	t.Helper()
+	e := newTestEnvWithConfig(t, func(cfg *config.Config) {
+		cfg.BroadcastCoalesce = window
+	})
+	id, host, guest, _ := e.createRoom("Coalesce", true)
+	_, added := e.do("POST", "/api/v1/rooms/"+id+"/tracks/add", host, map[string]any{
+		"tracks": []model.Track{{Title: "C", SourceURL: e.upstream.URL + "/c.mp3", Duration: ptr(60), IsDirect: true}},
+	})
+	baseQ := added["queue"].(map[string]any)["queueRev"].(float64)
+	_, paused := e.do("POST", "/api/v1/rooms/"+id+"/pause", host, nil)
+	baseRev := paused["revision"].(float64)
+
+	conn, _, err := e.dialWS(id, guest)
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { conn.Close() })
+	readMsg(t, conn, "welcome", 3*time.Second)
+	if window > 0 {
+		// The pre-burst window flushes while we wait; its trailing frames carry
+		// exactly the floor revisions and are filtered by readBroadcasts.
+		time.Sleep(window + 200*time.Millisecond)
+	}
+	return e, id, host, conn, baseRev, baseQ
+}
+
+// Two rapid mutations inside the collapse window must yield at most one
+// immediate + one collapsed `state` frame, and the collapsed frame must carry
+// the freshest snapshot: final revision, a fire-time serverTime (never older
+// than the last mutation) and the last position — collapsing never drops it.
+func TestWebSocketBroadcastCoalescing(t *testing.T) {
+	e, id, host, conn, baseRev, baseQ := setupCoalescedRoom(t, 1500*time.Millisecond)
+
+	e.do("POST", "/api/v1/rooms/"+id+"/seek", host, map[string]any{"position": 20.0})
+	_, second := e.do("POST", "/api/v1/rooms/"+id+"/seek", host, map[string]any{"position": 21.0})
+	wantRev := second["revision"].(float64)
+	wantTime := second["serverTime"].(float64)
+
+	frames := readBroadcasts(t, conn, baseRev, baseQ, wantRev, 10*time.Second)
+	var states []map[string]any
+	for _, f := range frames {
+		if f.kind == "state" {
+			states = append(states, f.msg)
+		}
+	}
+	if len(states) < 1 || len(states) > 2 {
+		t.Fatalf("two rapid mutations must collapse to <=2 state frames, got %d", len(states))
+	}
+	last := states[len(states)-1]
+	if got := last["revision"].(float64); got != wantRev {
+		t.Fatalf("coalesced state is stale: revision %v, want %v", got, wantRev)
+	}
+	if got := last["serverTime"].(float64); got < wantTime {
+		t.Fatalf("fire-time snapshot older than the final mutation: %v < %v", got, wantTime)
+	}
+	if pos := last["playback"].(map[string]any)["position"].(float64); pos != 21 {
+		t.Fatalf("final mutation dropped: position = %v, want 21", pos)
+	}
+}
+
+// The flush must push `queue` before `state` (clients apply the new track list
+// before the playhead pointing into it), and a collapsed window must carry
+// every mutation that piled up.
+func TestWebSocketCoalescingQueueBeforeState(t *testing.T) {
+	e, id, host, conn, baseRev, baseQ := setupCoalescedRoom(t, 1500*time.Millisecond)
+
+	add := func(title string) {
+		e.do("POST", "/api/v1/rooms/"+id+"/tracks/add", host, map[string]any{
+			"tracks": []model.Track{{Title: title, SourceURL: e.upstream.URL + "/" + title + ".mp3", Duration: ptr(60), IsDirect: true}},
+		})
+	}
+	add("A") // leading edge: queue #1 goes out immediately, window opens
+	add("B") // collapses into the window
+	_, seek := e.do("POST", "/api/v1/rooms/"+id+"/seek", host, map[string]any{"position": 5.0})
+	wantRev := seek["revision"].(float64)
+
+	frames := readBroadcasts(t, conn, baseRev, baseQ, wantRev, 10*time.Second)
+	var queues, states int
+	lastQueueAt, lastStateAt := -1, -1
+	for i, f := range frames {
+		if f.kind == "queue" {
+			queues++
+			lastQueueAt = i
+		} else {
+			states++
+			lastStateAt = i
+		}
+	}
+	if queues < 1 || queues > 2 || states < 1 || states > 2 {
+		t.Fatalf("three mutations in one window must collapse, got queues=%d states=%d order=%v", queues, states, kinds(frames))
+	}
+	if lastQueueAt > lastStateAt {
+		t.Fatalf("collapsed queue must precede state, order=%v", kinds(frames))
+	}
+	// The final queue snapshot carries the whole burst (C+A+B).
+	finalQueue := frames[lastQueueAt].msg
+	if got := len(finalQueue["tracks"].([]any)); got != 3 {
+		t.Fatalf("collapsed queue lost mutations: %d tracks, want 3", got)
+	}
+}
+
+// SL_BROADCAST_COALESCE=0 disables collapsing: every mutation is delivered.
+func TestWebSocketCoalesceDisabledDeliversEveryMutation(t *testing.T) {
+	e, id, host, conn, baseRev, baseQ := setupCoalescedRoom(t, 0)
+
+	_, first := e.do("POST", "/api/v1/rooms/"+id+"/seek", host, map[string]any{"position": 20.0})
+	_, second := e.do("POST", "/api/v1/rooms/"+id+"/seek", host, map[string]any{"position": 21.0})
+	wantRev := second["revision"].(float64)
+
+	frames := readBroadcasts(t, conn, baseRev, baseQ, wantRev, 5*time.Second)
+	var states []map[string]any
+	for _, f := range frames {
+		if f.kind == "state" {
+			states = append(states, f.msg)
+		}
+	}
+	if len(states) != 2 {
+		t.Fatalf("coalescing off must deliver every mutation, got %d state frames", len(states))
+	}
+	if got := states[0]["revision"].(float64); got != first["revision"].(float64) {
+		t.Fatalf("first frame revision = %v, want %v", got, first["revision"])
+	}
+	if p0 := states[0]["playback"].(map[string]any)["position"].(float64); p0 != 20 {
+		t.Fatalf("first frame position = %v, want 20", p0)
+	}
+	if p1 := states[1]["playback"].(map[string]any)["position"].(float64); p1 != 21 {
+		t.Fatalf("second frame position = %v, want 21", p1)
+	}
+}

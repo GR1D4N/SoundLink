@@ -12,6 +12,7 @@ import (
 	"net/http"
 	"os"
 	"path/filepath"
+	"sort"
 	"strconv"
 	"strings"
 	"sync"
@@ -39,6 +40,10 @@ type Server struct {
 	// httpc is the guarded client for every outbound fetch made on behalf of
 	// a user (stream proxy, HLS sub-resources, redirects).
 	httpc *http.Client
+	// GuardProxy, when non-nil, is the in-process loopback forward proxy that
+	// yt-dlp is pointed at via --proxy, so the external tool cannot resolve
+	// DNS past the SSRF guard. Started in New, released by Close.
+	GuardProxy *netguard.GuardProxy
 	// trusted holds the pre-parsed SL_TRUSTED_PROXIES networks.
 	trusted []*net.IPNet
 
@@ -51,9 +56,13 @@ type Server struct {
 
 func New(cfg *config.Config, mgr *room.Manager, ex *extract.Extractor) *Server {
 	s := &Server{
-		cfg:            cfg,
-		mgr:            mgr,
-		stm:            stream.NewManager(stream.Options{DataDir: cfg.DataDir, Secret: cfg.Secret, TicketTTL: cfg.TicketTTL}),
+		cfg: cfg,
+		mgr: mgr,
+		stm: stream.NewManager(stream.Options{
+			DataDir: cfg.DataDir, Secret: cfg.Secret, TicketTTL: cfg.TicketTTL,
+			// P1: coalesced chat persistence (see internal/stream/manager.go).
+			ChatSaveDebounce: cfg.ChatSaveDebounce,
+		}),
 		ex:             ex,
 		httpc:          netguard.New(cfg.AllowPrivateSources),
 		trusted:        parseTrustedProxies(cfg.TrustedProxies),
@@ -69,9 +78,34 @@ func New(cfg *config.Config, mgr *room.Manager, ex *extract.Extractor) *Server {
 	if err := s.stm.Load(); err != nil {
 		log.Printf("load streams: %v", err)
 	}
+	// Close the yt-dlp DNS-rebinding gap: run the external tool through the
+	// in-process guard proxy (--proxy on loopback) so every connection it
+	// makes passes this package's SSRF checks. Deliberate choice: when
+	// AllowPrivateSources is on (dev/LAN installs) an *unguarded* proxy would
+	// add no protection, so the proxy is not started at all and yt-dlp keeps
+	// direct access — that mode already permits private destinations.
+	if cfg.YtdlpProxy && ex.HasTool() && !cfg.AllowPrivateSources {
+		gp, err := netguard.StartGuardProxy(false)
+		if err != nil {
+			log.Printf("yt-dlp guard proxy: %v — running yt-dlp unguarded", err)
+		} else {
+			ex.SetProxy(gp.URL())
+			s.GuardProxy = gp
+			log.Printf("yt-dlp guard proxy listening on %s", gp.URL())
+		}
+	}
 	mgr.OnState = s.hub.broadcastState
 	mgr.OnQueue = s.hub.broadcastQueue
 	return s
+}
+
+// Close releases the background resources started by New — currently the
+// yt-dlp guard proxy. The main binary must call it during shutdown, after the
+// HTTP listeners have stopped serving.
+func (s *Server) Close() {
+	if s.GuardProxy != nil {
+		s.GuardProxy.Close()
+	}
 }
 
 // Handler builds the routing table.
@@ -404,10 +438,25 @@ type rateLimiter struct {
 	prefix string
 	seen   map[string]*bucket
 	lastGC time.Time
+	// cap hard-bounds the map size so a spoofed-IP flood cannot grow the
+	// limiter without limit (memory is the failure mode, not fairness).
+	cap int
 }
 
+// rateLimiterCap is the production memory ceiling per limiter instance.
+const rateLimiterCap = 100_000
+
 func newRateLimiter(limit int, period time.Duration) *rateLimiter {
-	return &rateLimiter{limit: limit, period: period, seen: map[string]*bucket{}}
+	return newRateLimiterWithCap(limit, period, rateLimiterCap)
+}
+
+// newRateLimiterWithCap builds a limiter with an explicit key cap (tests use
+// tiny caps; production goes through newRateLimiter).
+func newRateLimiterWithCap(limit int, period time.Duration, capacity int) *rateLimiter {
+	if capacity <= 0 {
+		capacity = rateLimiterCap
+	}
+	return &rateLimiter{limit: limit, period: period, seen: map[string]*bucket{}, cap: capacity}
 }
 
 func (l *rateLimiter) Allow(key string) bool {
@@ -417,7 +466,9 @@ func (l *rateLimiter) Allow(key string) bool {
 	now := time.Now()
 	l.mu.Lock()
 	defer l.mu.Unlock()
-	if now.Sub(l.lastGC) > 10*l.period {
+	// Opportunistic GC once per period: stale keys (window older than the
+	// period) can never be reused, so they must not squat until overflow.
+	if now.Sub(l.lastGC) > l.period {
 		l.lastGC = now
 		for k, b := range l.seen {
 			if now.Sub(b.window) > l.period {
@@ -427,6 +478,9 @@ func (l *rateLimiter) Allow(key string) bool {
 	}
 	b, ok := l.seen[key]
 	if !ok || now.Sub(b.window) > l.period {
+		if !ok && len(l.seen) >= l.cap {
+			l.makeRoom(now)
+		}
 		l.seen[key] = &bucket{count: 1, window: now}
 		return true
 	}
@@ -435,6 +489,33 @@ func (l *rateLimiter) Allow(key string) bool {
 	}
 	b.count++
 	return true
+}
+
+// makeRoom frees space for one new key at capacity: first drop expired
+// windows, then — only if the map is still full — evict the oldest quarter by
+// bucket.window (least recently started windows, i.e. the keys most likely
+// idle). Overflow is rare, so sorting the whole map here is acceptable.
+func (l *rateLimiter) makeRoom(now time.Time) {
+	for k, b := range l.seen {
+		if now.Sub(b.window) > l.period {
+			delete(l.seen, k)
+		}
+	}
+	if len(l.seen) < l.cap {
+		return
+	}
+	type entry struct {
+		key string
+		at  time.Time
+	}
+	ents := make([]entry, 0, len(l.seen))
+	for k, b := range l.seen {
+		ents = append(ents, entry{k, b.window})
+	}
+	sort.Slice(ents, func(i, j int) bool { return ents[i].at.Before(ents[j].at) })
+	for _, e := range ents[:len(ents)/4] {
+		delete(l.seen, e.key)
+	}
 }
 
 // -------------------------------------------------------------- handlers ---

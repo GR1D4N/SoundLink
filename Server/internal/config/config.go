@@ -55,6 +55,43 @@ type Config struct {
 	ExtractPerMn   int
 	CORSOrigin     string
 
+	// --- chat & live hardening (docs/improvement-plan.md §2) ---
+
+	// ChatMaxRunes rejects chat messages longer than this many runes.
+	ChatMaxRunes int
+	// ChatBurst is the token-bucket capacity for chat messages per identity:
+	// a user may fire this many messages back-to-back before getting polite
+	// rate-limit errors; sustained flow is 1 message/second.
+	ChatBurst int
+	// ChatMute is how long an identity stays muted after the spam-strike limit.
+	ChatMute time.Duration
+	// LoginPerMin bounds stream login attempts per IP.
+	LoginPerMin int
+	// MaxStreamUsers caps logged-in nicks per live stream (0 = unlimited).
+	MaxStreamUsers int
+	// MaxLiveListeners caps concurrent live-audio listeners per stream (0 = unlimited).
+	MaxLiveListeners int
+	// ChatSaveDebounce coalesces stream-record writes triggered by chat traffic.
+	ChatSaveDebounce time.Duration
+	// StreamGrace is how long the broadcaster may stay disconnected before the
+	// ephemeral stream room is torn down.
+	StreamGrace time.Duration
+
+	// --- realtime ---
+
+	// BroadcastCoalesce merges per-room state/queue broadcasts that land within
+	// this window (first event is sent immediately). 0 disables coalescing.
+	BroadcastCoalesce time.Duration
+	// ShutdownTimeout bounds graceful HTTP shutdown.
+	ShutdownTimeout time.Duration
+
+	// --- security ---
+
+	// YtdlpProxy routes yt-dlp's own outbound traffic through the in-process
+	// netguard forward proxy (loopback listener), closing the DNS-rebinding
+	// gap between the guarded Go HTTP clients and the external tool.
+	YtdlpProxy bool
+
 	// TrustedProxies lists CIDRs/IPs of reverse proxies allowed to set
 	// X-Forwarded-For/-Host/-Proto. Empty means headers are ignored.
 	TrustedProxies []string
@@ -97,6 +134,18 @@ func Load() (*Config, error) {
 
 		AllowLocalFiles: envBool("SL_ALLOW_LOCAL_FILES", false),
 
+		ChatMaxRunes:      1000,
+		ChatBurst:         20,
+		ChatMute:          time.Minute,
+		LoginPerMin:       5,
+		MaxStreamUsers:    1000,
+		MaxLiveListeners:  2000,
+		ChatSaveDebounce:  2 * time.Second,
+		StreamGrace:       45 * time.Second,
+		BroadcastCoalesce: 120 * time.Millisecond,
+		ShutdownTimeout:   10 * time.Second,
+		YtdlpProxy:        true,
+
 		AllowPrivateSources: envBool("SL_ALLOW_PRIVATE_SOURCES", false),
 		LogRequests:         envBool("SL_LOG_REQUESTS", false),
 	}
@@ -135,6 +184,27 @@ func Load() (*Config, error) {
 	if c.ExtractPerMn, err = envInt("SL_EXTRACT_PER_MINUTE", 30); err != nil {
 		return nil, err
 	}
+	if c.ChatMaxRunes, err = envInt("SL_CHAT_MAX_RUNES", c.ChatMaxRunes); err != nil {
+		return nil, err
+	}
+	if c.ChatBurst, err = envInt("SL_CHAT_BURST", c.ChatBurst); err != nil {
+		return nil, err
+	}
+	if c.LoginPerMin, err = envInt("SL_LOGIN_PER_MINUTE", c.LoginPerMin); err != nil {
+		return nil, err
+	}
+	if c.MaxStreamUsers, err = envInt("SL_MAX_STREAM_USERS", c.MaxStreamUsers); err != nil {
+		return nil, err
+	}
+	if c.MaxLiveListeners, err = envInt("SL_MAX_LIVE_LISTENERS", c.MaxLiveListeners); err != nil {
+		return nil, err
+	}
+	c.ChatMute = envDuration("SL_CHAT_MUTE", c.ChatMute)
+	c.ChatSaveDebounce = envDuration("SL_CHAT_SAVE_DEBOUNCE", c.ChatSaveDebounce)
+	c.StreamGrace = envDuration("SL_STREAM_GRACE", c.StreamGrace)
+	c.BroadcastCoalesce = envDuration("SL_BROADCAST_COALESCE", c.BroadcastCoalesce)
+	c.ShutdownTimeout = envDuration("SL_SHUTDOWN_TIMEOUT", c.ShutdownTimeout)
+	c.YtdlpProxy = envBool("SL_YTDLP_PROXY", c.YtdlpProxy)
 	switch c.TLSMode {
 	case TLSOff, TLSACME, TLSFile:
 	default:

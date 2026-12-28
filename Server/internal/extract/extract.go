@@ -49,6 +49,11 @@ type Extractor struct {
 	YtdlpPath   string
 	MaxPlaylist int
 	HTTP        *http.Client
+	// Proxy, when set, is passed to yt-dlp as --proxy so the tool's own
+	// connections and DNS lookups go through the in-process netguard proxy
+	// instead of bypassing the SSRF guard. Empty means yt-dlp connects
+	// directly. Set once at startup via SetProxy, before any extraction runs.
+	Proxy string
 	// VK is the native VK Music client (yt-dlp has no VK audio extractor).
 	VK *vkClient
 
@@ -100,6 +105,13 @@ func (e *Extractor) SetHTTPClient(c *http.Client) {
 	}
 	e.HTTP = c
 	e.vkClient().http = c
+}
+
+// SetProxy points every yt-dlp invocation at proxyURL (the loopback netguard
+// guard proxy, e.g. "http://127.0.0.1:34567"). Call it once at startup, before
+// the first extraction: runYtdlp reads e.Proxy without locking.
+func (e *Extractor) SetProxy(proxyURL string) {
+	e.Proxy = proxyURL
 }
 
 // Result of extracting one link.
@@ -564,6 +576,12 @@ func (e *Extractor) runYtdlp(ctx context.Context, rawURL string, playlistLimit i
 	}
 	if playlistLimit == 1 {
 		args = append(args, "--no-playlist")
+	}
+	// yt-dlp resolves DNS in its own process and would otherwise bypass the
+	// SSRF-guarded Go dialer entirely; --proxy sends it through the loopback
+	// netguard proxy, which re-validates every connection.
+	if e.Proxy != "" {
+		args = append(args, "--proxy", e.Proxy)
 	}
 	args = append(args, rawURL)
 	cmd := exec.CommandContext(runCtx, e.YtdlpPath, args...)

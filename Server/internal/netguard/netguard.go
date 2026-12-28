@@ -179,6 +179,57 @@ func guardedDialContext(dial func(context.Context, string, string) (net.Conn, er
 	}
 }
 
+// ResolvePublic resolves a dial target ("host:port"; IP literals are used
+// directly without any DNS) into the concrete "ip:port" addresses that the
+// guard policy allows, in resolver order. It is exported for the loopback
+// guard proxy (see proxy.go): the tool behind it (yt-dlp) resolves names
+// itself, so the proxy must resolve and validate every CONNECT target on its
+// own and dial only the validated IP literal — the name is never handed to a
+// dialer, which is what defeats DNS rebinding.
+//
+// The returned targets carry an error wrapping ErrBlockedSource when nothing
+// may be dialed, and addr must include a port.
+func ResolvePublic(ctx context.Context, addr string, allowPrivate bool) ([]string, error) {
+	host, port, err := net.SplitHostPort(addr)
+	if err != nil {
+		return nil, fmt.Errorf("netguard: адрес цели должен быть вида host:port: %w", err)
+	}
+	ips, err := lookupIPs(ctx, host)
+	if err != nil {
+		return nil, err
+	}
+	ips, err = GuardIPs(host, ips, allowPrivate)
+	if err != nil {
+		return nil, err
+	}
+	out := make([]string, 0, len(ips))
+	for _, ip := range ips {
+		out = append(out, net.JoinHostPort(ip.String(), port))
+	}
+	return out, nil
+}
+
+// GuardIPs applies the dial policy to already-resolved addresses. With
+// allowPrivate every address is accepted. Otherwise the answer must consist
+// only of public addresses: a name mixing public and private records is
+// refused as a whole rather than dialed through its public subset, because
+// such an answer is exactly what a DNS-rebinding probe looks like (and a
+// zero-address answer yields ErrBlockedSource).
+func GuardIPs(host string, ips []net.IP, allowPrivate bool) ([]net.IP, error) {
+	if len(ips) == 0 {
+		return nil, fmt.Errorf("%w: %s не имеет адресов", ErrBlockedSource, host)
+	}
+	if allowPrivate {
+		return ips, nil
+	}
+	for _, ip := range ips {
+		if !IsPublicIP(ip) {
+			return nil, fmt.Errorf("%w: %s → %s", ErrBlockedSource, host, ip)
+		}
+	}
+	return ips, nil
+}
+
 func lookupIPs(ctx context.Context, host string) ([]net.IP, error) {
 	// Drop a zone ("fe80::1%en0") before parsing a literal.
 	if i := strings.IndexByte(host, '%'); i >= 0 {

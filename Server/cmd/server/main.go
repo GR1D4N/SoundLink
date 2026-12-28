@@ -73,6 +73,10 @@ func main() {
 		ReadHeaderTimeout: 15 * time.Second,
 		IdleTimeout:       120 * time.Second,
 	}
+	// every started listener must be shut down on exit, not just the main one:
+	// TLS and redirect servers used to leak their sockets through the old
+	// single-Shutdown path.
+	started := []*http.Server{httpSrv}
 
 	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
 	defer stop()
@@ -85,23 +89,25 @@ func main() {
 
 	case config.TLSFile:
 		httpSrv.Addr = cfg.Addr // plain listener redirects to HTTPS
+		redirect := &http.Server{
+			Addr:              cfg.Addr,
+			Handler:           httpsRedirectHandler(cfg),
+			ReadHeaderTimeout: 10 * time.Second,
+		}
+		started = append(started, redirect)
 		go func() {
-			redirect := &http.Server{
-				Addr:              cfg.Addr,
-				Handler:           httpsRedirectHandler(cfg),
-				ReadHeaderTimeout: 10 * time.Second,
-			}
 			if err := redirect.ListenAndServe(); err != nil && !errors.Is(err, http.ErrServerClosed) {
 				log.Printf("redirect server: %v", err)
 			}
 		}()
+		tlsSrv := &http.Server{
+			Addr:              cfg.HTTPSAddr,
+			Handler:           srv.Handler(),
+			ReadHeaderTimeout: 15 * time.Second,
+			IdleTimeout:       120 * time.Second,
+		}
+		started = append(started, tlsSrv)
 		go func() {
-			tlsSrv := &http.Server{
-				Addr:              cfg.HTTPSAddr,
-				Handler:           srv.Handler(),
-				ReadHeaderTimeout: 15 * time.Second,
-				IdleTimeout:       120 * time.Second,
-			}
 			if err := tlsSrv.ListenAndServeTLS(cfg.TLSCertFile, cfg.TLSKeyFile); err != nil && !errors.Is(err, http.ErrServerClosed) {
 				log.Fatalf("https: %v", err)
 			}
@@ -116,16 +122,20 @@ func main() {
 			HostPolicy: autocert.HostWhitelist(cfg.ACMEDomains...),
 		}
 		// HTTP-01 challenges + redirect to HTTPS on the plain listener.
+		// The listener must actually be served: autocert otherwise falls back
+		// to TLS-ALPN-01 only, and the documented :80 redirect stays dead.
 		httpSrv.Addr = cfg.Addr
 		httpSrv.Handler = certMgr.HTTPHandler(httpsRedirectHandler(cfg))
+		go serve(httpSrv, false)
+		tlsSrv := &http.Server{
+			Addr:              cfg.HTTPSAddr,
+			Handler:           srv.Handler(),
+			ReadHeaderTimeout: 15 * time.Second,
+			IdleTimeout:       120 * time.Second,
+			TLSConfig:         certMgr.TLSConfig(),
+		}
+		started = append(started, tlsSrv)
 		go func() {
-			tlsSrv := &http.Server{
-				Addr:              cfg.HTTPSAddr,
-				Handler:           srv.Handler(),
-				ReadHeaderTimeout: 15 * time.Second,
-				IdleTimeout:       120 * time.Second,
-				TLSConfig:         certMgr.TLSConfig(),
-			}
 			if err := tlsSrv.ListenAndServeTLS("", ""); err != nil && !errors.Is(err, http.ErrServerClosed) {
 				log.Fatalf("https: %v", err)
 			}
@@ -135,9 +145,18 @@ func main() {
 
 	<-ctx.Done()
 	log.Printf("shutting down…")
-	shutdownCtx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+	timeout := cfg.ShutdownTimeout
+	if timeout <= 0 {
+		timeout = 10 * time.Second
+	}
+	// One deadline budget for all listeners (slow clients are force-closed by
+	// Shutdown returning, never blocking the exit path).
+	shutdownCtx, cancel := context.WithTimeout(context.Background(), timeout)
 	defer cancel()
-	_ = httpSrv.Shutdown(shutdownCtx)
+	for _, hs := range started {
+		_ = hs.Shutdown(shutdownCtx)
+	}
+	srv.Close()           // releases the yt-dlp guard proxy listener
 	srv.ShutdownStreams() // live rooms are ephemeral: wipe them on shutdown
 	mgr.Stop()            // flushes all rooms to disk
 	log.Printf("bye")

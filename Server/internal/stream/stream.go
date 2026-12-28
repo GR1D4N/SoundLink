@@ -42,11 +42,12 @@ func (r Role) String() string {
 }
 
 var (
-	ErrNotFound   = errors.New("stream not found")
-	ErrForbidden  = errors.New("forbidden")
-	ErrBadRequest = errors.New("bad request")
-	ErrNickTaken  = errors.New("nick already taken")
-	ErrNotLive    = errors.New("stream is not live")
+	ErrNotFound    = errors.New("stream not found")
+	ErrForbidden   = errors.New("forbidden")
+	ErrBadRequest  = errors.New("bad request")
+	ErrNickTaken   = errors.New("nick already taken")
+	ErrNotLive     = errors.New("stream is not live")
+	ErrChatTooLong = errors.New("chat message too long")
 )
 
 // maxChat bounds the persisted/broadcast history per stream.
@@ -167,6 +168,9 @@ func sanitizeNick(nick string) string {
 	return nick
 }
 
+// sanitizeChat normalises a chat message: newlines/tabs collapse to spaces and
+// other control characters are removed. It no longer truncates silently — an
+// over-long message is rejected by AddChat (see ErrChatTooLong, plan §2).
 func sanitizeChat(text string) string {
 	text = strings.Map(func(r rune) rune {
 		if r == '\n' || r == '\r' || r == '\t' {
@@ -177,9 +181,6 @@ func sanitizeChat(text string) string {
 		}
 		return r
 	}, strings.TrimSpace(text))
-	if runes := []rune(text); len(runes) > 500 {
-		text = string(runes[:500])
-	}
 	return text
 }
 
@@ -290,10 +291,16 @@ func (s *Stream) UserCount() int {
 // ---------------------------------------------------------------- chat ------
 
 // AddChat appends a validated chat message and returns the stored copy.
-func (s *Stream) AddChat(nick, text string, host bool) (Message, error) {
+// maxRunes caps the sanitised message length (<=0 = no limit); over-long text
+// is rejected with ErrChatTooLong *before* anything is stored, so nothing
+// reaches history or disk (plan §2: no silent truncation).
+func (s *Stream) AddChat(nick, text string, host bool, maxRunes int) (Message, error) {
 	text = sanitizeChat(text)
 	if text == "" {
 		return Message{}, fmt.Errorf("%w: пустое сообщение", ErrBadRequest)
+	}
+	if maxRunes > 0 && len([]rune(text)) > maxRunes {
+		return Message{}, ErrChatTooLong
 	}
 	msg := Message{
 		ID:   NewID(),

@@ -114,10 +114,22 @@ func (s *Server) handleGetStream(w http.ResponseWriter, r *http.Request) {
 	})
 }
 
-// handleStreamLogin claims a chat nick. A duplicate nick is a 409.
+// handleStreamLogin claims a chat nick. A duplicate nick is a 409. Hardening
+// (plan §2.1): cfg.LoginPerMin login attempts per (stream, client IP) per
+// minute (429 rate_limited) and a users cap of cfg.MaxStreamUsers
+// (507 stream_full). Login is REST-only; the WS path never logs in.
 func (s *Server) handleStreamLogin(w http.ResponseWriter, r *http.Request) {
+	id := r.PathValue("id")
+	if !s.chatHub.loginLimiter.Allow("login:" + id + ":" + s.clientIP(r)) {
+		writeErr(w, http.StatusTooManyRequests, "rate_limited", "Слишком много попыток входа, попробуйте позже")
+		return
+	}
 	st, _, _, ok := s.streamAuth(w, r, false)
 	if !ok {
+		return
+	}
+	if max := s.cfg.MaxStreamUsers; max > 0 && st.UserCount() >= max {
+		writeErr(w, http.StatusInsufficientStorage, "stream_full", "В трансляции достигнут лимит участников")
 		return
 	}
 	var body struct {
@@ -156,7 +168,10 @@ func (s *Server) handleStreamChatHistory(w http.ResponseWriter, r *http.Request)
 
 // handleStreamChatSend posts a chat message over REST (Socket.IO-free fallback
 // for clients that cannot keep a WebSocket). The host writes as the stream
-// name; logged-in listeners write under their claimed nick.
+// name; logged-in listeners write under their claimed nick. It shares the exact
+// moderation state with the WS path (chat_policy.go): raw 4 KiB byte cap →
+// 400 chat_too_long, token bucket → 429 rate_limited + Retry-After (s),
+// spam-kick/mute → 403 chat_muted + Retry-After (s), rune cap → 400.
 func (s *Server) handleStreamChatSend(w http.ResponseWriter, r *http.Request) {
 	st, role, nick, ok := s.streamAuth(w, r, false)
 	if !ok {
@@ -166,6 +181,12 @@ func (s *Server) handleStreamChatSend(w http.ResponseWriter, r *http.Request) {
 		writeErr(w, http.StatusForbidden, "login_required", "Сначала войдите в чат")
 		return
 	}
+	// Raw body byte cap (plan §2.1): bodies bigger than the whole 4 KiB chat
+	// allowance are rejected before any JSON work.
+	if r.ContentLength > chatMaxTextBytes {
+		writeErr(w, http.StatusBadRequest, "chat_too_long", "Сообщение слишком большое (максимум 4 КБ)")
+		return
+	}
 	var body struct {
 		Text string `json:"text"`
 	}
@@ -173,8 +194,19 @@ func (s *Server) handleStreamChatSend(w http.ResponseWriter, r *http.Request) {
 		writeErr(w, http.StatusBadRequest, "bad_request", "Ожидается JSON: {text}")
 		return
 	}
-	msg, err := st.AddChat(nick, body.Text, role == stream.RoleHost)
+	if len(body.Text) > chatMaxTextBytes {
+		writeErr(w, http.StatusBadRequest, "chat_too_long", "Сообщение слишком большое (максимум 4 КБ)")
+		return
+	}
+	if v := s.chatHub.policy.allow(chatIdentityKey(st.ID(), role, bearerToken(r), s.clientIP(r))); chatVerdictError(w, v) {
+		return
+	}
+	msg, err := st.AddChat(nick, body.Text, role == stream.RoleHost, s.cfg.ChatMaxRunes)
 	if err != nil {
+		if errors.Is(err, stream.ErrChatTooLong) {
+			writeErr(w, http.StatusBadRequest, "chat_too_long", chatTooLongMessage(s.cfg.ChatMaxRunes))
+			return
+		}
 		writeErr(w, http.StatusBadRequest, "bad_request", err.Error())
 		return
 	}
@@ -226,7 +258,9 @@ func (s *Server) handleStopStream(w http.ResponseWriter, r *http.Request) {
 
 // finishStream tears down every trace of a live-stream room: listeners and
 // chat sockets are closed, the audio hub forgets the stream and the manager
-// removes the persisted record with its auth data and chat history.
+// removes the persisted record with its auth data and chat history. An
+// immediate flush before the delete is pointless (delete removes the file and
+// the manager drops pending debounced writes), so none is done here.
 func (s *Server) finishStream(id, reason string) {
 	if st, ok := s.stm.Get(id); ok {
 		st.SetLive(false)
@@ -241,10 +275,20 @@ func (s *Server) finishStream(id, reason string) {
 	}
 }
 
+// defaultStreamGrace mirrors the config default (SL_STREAM_GRACE=45s) for
+// environments where cfg.StreamGrace is unset/zero (e.g. hand-built Configs in
+// tests): cleanup must never fire instantly on a reconnecting broadcaster.
+const defaultStreamGrace = 45 * time.Second
+
 // scheduleStreamCleanup removes a stream whose ingest disappeared unless the
-// broadcaster reconnects within the grace period.
+// broadcaster reconnects within the grace period (cfg.StreamGrace, plan §2:
+// a short mobile-network hiccup must not kill the broadcast).
 func (s *Server) scheduleStreamCleanup(id string) {
-	time.AfterFunc(15*time.Second, func() {
+	grace := s.cfg.StreamGrace
+	if grace <= 0 {
+		grace = defaultStreamGrace
+	}
+	time.AfterFunc(grace, func() {
 		if s.live.isLive(id) {
 			return
 		}
@@ -258,10 +302,15 @@ func (s *Server) scheduleStreamCleanup(id string) {
 
 // ShutdownStreams deletes every live-stream room. Called on graceful shutdown:
 // ingest sockets cannot survive the process, so their metadata must not either.
+// The manager flush happens last: a debounced chat write must reach disk (or
+// be dropped together with the record) before the process exits, so at most
+// one debounce interval of history can be lost to a hard crash, never to an
+// orderly shutdown.
 func (s *Server) ShutdownStreams() {
 	for _, id := range s.stm.IDs() {
 		s.finishStream(id, "Сервер остановлен")
 	}
+	s.stm.Stop()
 }
 
 // scheduleUnlivedStreamCleanup drops a created stream that never started
