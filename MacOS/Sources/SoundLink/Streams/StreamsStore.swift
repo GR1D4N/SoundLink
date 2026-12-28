@@ -20,6 +20,10 @@ enum StreamError: LocalizedError, Equatable {
     case loginRequired
     case waitingForLive
     case waitingForAudio
+    /// Chat protocol rejection (§2.1): `chat_too_long` / `rate_limited` /
+    /// `chat_muted` / `chat_kicked` from the REST fallback, carrying the
+    /// server's cooldown hint in milliseconds so the UI can honour it.
+    case chatPolicy(code: String, message: String?, retryAfterMs: Double?)
 
     var errorDescription: String? {
         switch self {
@@ -33,6 +37,7 @@ enum StreamError: LocalizedError, Equatable {
         case .loginRequired: return "Сначала войдите в чат"
         case .waitingForLive: return "Эфир ещё не начался"
         case .waitingForAudio: return "Ждём звук от стримера…"
+        case .chatPolicy(_, let message, _): return message ?? "Сообщение отклонено сервером"
         }
     }
 }
@@ -79,6 +84,19 @@ final class StreamsStore {
     private(set) var isLoggingIn = false
     var lastError: String?
     var isBusy = false
+    /// Server rejection shown under the chat input: an over-long draft, or the
+    /// remaining cooldown after `rate_limited` / `chat_muted` (§2.2).
+    private(set) var chatStatus: String?
+    /// Non-nil while a `rate_limited` / `chat_muted` cooldown blocks sending.
+    /// The send button is disabled until this deadline passes.
+    private(set) var chatSendDisabledUntil: Date?
+    /// Set on `chat_kicked` or a 1008 close. The chat socket is NOT
+    /// auto-reconnected while this holds; only `reconnectChatFromKick()` clears
+    /// it. Network drops keep reconnecting per the retry policy regardless.
+    private(set) var isChatKicked = false
+    /// True once live-audio recovery exhausted its retry budget; the stream
+    /// view then offers a manual retry instead of another silent reconnect.
+    private(set) var liveRecoveryFailed = false
 
     // Broadcaster state
     private(set) var isBroadcasting = false
@@ -104,6 +122,13 @@ final class StreamsStore {
     @ObservationIgnored private var ingestReconnectTask: Task<Void, Never>?
     @ObservationIgnored private var ingestKeepaliveTask: Task<Void, Never>?
     @ObservationIgnored private var recoveryTask: Task<Void, Never>?
+    /// Drives the visible per-second countdown while a chat cooldown blocks the
+    /// send button; cancelled when the deadline lands or the view detaches.
+    @ObservationIgnored private var chatCooldownTask: Task<Void, Never>?
+    /// Attempt + window bookkeeping for the bounded live-listener recovery, so
+    /// `StreamRetryPolicy` stays a pure type.
+    @ObservationIgnored private var liveRecoveryDeadline: Date?
+    @ObservationIgnored private var liveRecoveryAttempts = 0
     @ObservationIgnored private var refreshTask: Task<Void, Never>?
     @ObservationIgnored private var subscribeTask: Task<Void, Never>?
     /// Called when the stream open in the content view disappears (ended or
@@ -168,6 +193,49 @@ final class StreamsStore {
 
     var canChat: Bool {
         (activeStreamID == nil && controlStreamID != nil) || userToken != nil
+    }
+
+    /// True while a server cooldown blocks the send button.
+    var isChatCoolingDown: Bool {
+        guard let until = chatSendDisabledUntil else { return false }
+        return until.timeIntervalSinceNow > 0
+    }
+
+    /// Everything the chat input checks before enabling send (§2.2).
+    var canSendChat: Bool {
+        !isChatKicked && !isChatCoolingDown
+    }
+
+    // MARK: - Chat policy (pure, see StreamRetryPolicy tests)
+
+    /// Hard limit from the server contract (`SL_CHAT_MAX_RUNES`).
+    nonisolated static let chatMaxChars = 1000
+    /// The client-side cooldown is the server hint + half a second so the send
+    /// cannot race the token bucket across clock skew.
+    nonisolated static let chatCooldownMargin: TimeInterval = 0.5
+    /// Error codes the chat UX handles specially (§2.2), identical for the WS
+    /// messages and the REST fallback.
+    nonisolated static let chatPolicyCodes: Set<String> = ["chat_too_long", "rate_limited", "chat_muted", "chat_kicked"]
+
+    /// Clips a draft to the server's rune limit (§2.1 rejects longer, silent
+    /// truncation is gone). Counts unicode scalars like the server's Go runes.
+    nonisolated static func clampedChatDraft(_ text: String) -> String {
+        guard text.unicodeScalars.count > chatMaxChars else { return text }
+        return String(String.UnicodeScalarView(text.unicodeScalars.prefix(chatMaxChars)))
+    }
+
+    /// Cooldown deadline for a server `retryAfter` hint. When the error carries
+    /// `serverTime` (unix ms) the deadline derives from the server wall clock so
+    /// a skewed local clock cannot shorten it; otherwise local now + wait.
+    nonisolated static func chatCooldownDeadline(
+        retryAfterMs: Double?,
+        serverTimeMs: Double?,
+        now: Date = Date(),
+        margin: TimeInterval = chatCooldownMargin
+    ) -> Date {
+        let wait = max(retryAfterMs ?? 0, 0) / 1000 + margin
+        if let serverTimeMs { return Date(timeIntervalSince1970: serverTimeMs / 1000 + wait) }
+        return now.addingTimeInterval(wait)
     }
 
     /// True when the listener's own messages were sent under `nick`.
@@ -249,19 +317,63 @@ final class StreamsStore {
         guard let path = resp["url"] as? String, let url = URL(string: savedStream.base + path) else {
             throw StreamError.server("Сервер вернул неожиданный ответ")
         }
+        // The server answered with a ticket: the outage is over, so a future
+        // hiccup gets the full retry budget again.
+        resetLiveRecoveryBudget()
         return url
     }
 
     /// Restarts live playback after a transient network/AVPlayer failure.
+    /// Bounded like the room reconnect policy (6 attempts / 120 s, exponential
+    /// 1.5→30 s with jitter) instead of the old flat 1.8 s loop that hammered
+    /// an unreachable server for the rest of the session. On exhaustion the
+    /// user gets an actionable message plus `retryLiveAudio()`.
     private func recoverLiveAudio() {
-        guard listeningStreamID != nil, live else { return }
+        guard listeningStreamID != nil, live, !liveRecoveryFailed else { return }
         recoveryTask?.cancel()
+        recoveryTask = nil
+        if liveRecoveryDeadline == nil {
+            liveRecoveryDeadline = Date().addingTimeInterval(StreamRetryPolicy.window)
+        }
+        let elapsed = StreamRetryPolicy.window - (liveRecoveryDeadline?.timeIntervalSinceNow ?? 0)
+        guard StreamRetryPolicy.allowsNextAttempt(after: liveRecoveryAttempts, elapsed: elapsed) else {
+            giveUpLiveRecovery()
+            return
+        }
+        liveRecoveryAttempts += 1
+        let delay = StreamRetryPolicy.interval(attempt: liveRecoveryAttempts)
         recoveryTask = Task { [weak self] in
-            try? await Task.sleep(nanoseconds: 1_800_000_000)
+            try? await Task.sleep(nanoseconds: UInt64(delay * 1_000_000_000))
             guard !Task.isCancelled, let self, let id = self.listeningStreamID else { return }
             guard self.live, self.saved.contains(where: { $0.id == id }) else { return }
             self.startListening(force: true)
         }
+    }
+
+    private func giveUpLiveRecovery() {
+        recoveryTask?.cancel()
+        recoveryTask = nil
+        liveRecoveryDeadline = nil
+        liveRecoveryFailed = true
+        lastError = "Не удалось вернуть звук трансляции (\(StreamRetryPolicy.maxAttempts) попыток за \(Int(StreamRetryPolicy.window)) с). Нажмите «Подновить звук», когда эфир снова будет доступен"
+    }
+
+    /// Manual retry from the stream view: resets the recovery budget and rejoins
+    /// the live edge immediately (same role as the room's «Переподключиться»).
+    func retryLiveAudio() {
+        liveRecoveryAttempts = 0
+        liveRecoveryDeadline = nil
+        liveRecoveryFailed = false
+        guard live, listeningStreamID != nil else { return }
+        startListening(force: true)
+    }
+
+    /// Called when a ticket fetch landed: the server answers again, so the next
+    /// hiccup starts from a fresh budget.
+    private func resetLiveRecoveryBudget() {
+        liveRecoveryAttempts = 0
+        liveRecoveryDeadline = nil
+        liveRecoveryFailed = false
     }
 
     private func localPlaybackStarted() {
@@ -363,6 +475,7 @@ final class StreamsStore {
             loginNick = role == "user" ? nick : nil
         }
         chat = []
+        resetLiveRecoveryBudget()
         let streamID = savedStream.id
         let token = userToken ?? savedStream.guestToken
         connectChat(streamID: streamID, base: savedStream.base, token: token)
@@ -387,6 +500,9 @@ final class StreamsStore {
         guard listeningStreamID != nil || activeStreamID != nil else { return }
         listeningStreamID = nil
         activeStreamID = nil
+        recoveryTask?.cancel()
+        recoveryTask = nil
+        resetLiveRecoveryBudget()
         playerRef?.exitLiveStreamMode()
         closeChat()
     }
@@ -599,13 +715,16 @@ final class StreamsStore {
         }
     }
 
+    /// Ingest keeps retrying for as long as the control panel is open (an
+    /// ended broadcast cancels the task), but with the shared exponential
+    /// growth capped at 30 s instead of the old flat ≤16 s cadence.
     private func scheduleIngestReconnect(streamID: String, base: String, token: String) {
         guard controlStreamID == streamID, ingestReconnectTask == nil else { return }
         ingestReconnectTask = Task { [weak self] in
             var attempt = 0
             while !Task.isCancelled {
                 attempt += 1
-                let delay = min(pow(2.0, Double(min(attempt, 4))), 16.0)
+                let delay = StreamRetryPolicy.interval(attempt: attempt)
                 try? await Task.sleep(nanoseconds: UInt64(delay * 1_000_000_000))
                 guard !Task.isCancelled, let self, self.controlStreamID == streamID else { return }
                 if self.isBroadcasting { return }
@@ -775,8 +894,21 @@ final class StreamsStore {
         let socket = StreamSocket(url: url, token: token)
         chatSocket = socket
         connection = .connecting
+        // Re-establishing the channel (reopen, login, manual button) starts a
+        // fresh chat session; server-side mutes still reject sends afterwards.
+        isChatKicked = false
         socket.onMessage = { [weak self] message in
             Task { @MainActor in self?.handle(message) }
+        }
+        socket.onCloseCode = { [weak self, weak socket] code, reason in
+            guard let self, let socket, self.chatSocket === socket else { return }
+            // 1008 (`chat_spam`) is a protocol-level ban, not a network drop:
+            // no auto-reconnect — the banner's manual button re-opens the chat.
+            if code == .policyViolation {
+                // The close reason is a machine code ("chat_spam"); the human
+                // text came with the `chat_kicked` error, if that path landed.
+                self.markChatKicked(reason: nil)
+            }
         }
         socket.onStateChange = { [weak self, weak socket] state in
             guard let self, let socket, self.chatSocket === socket else { return }
@@ -796,22 +928,36 @@ final class StreamsStore {
         socket.start()
     }
 
+    /// Token the chat channel uses for the stream currently open (host context
+    /// first, then the listener's user token, then the guest token).
+    private func chatToken(for stream: SavedStream) -> String {
+        let hostContext = activeStreamID == nil && controlStreamID != nil
+        return hostContext
+            ? (stream.hostToken ?? "")
+            : (userTokens[stream.id]?.token ?? stream.guestToken)
+    }
+
     private func closeChat() {
         chatSocket?.finish()
         chatSocket = nil
         chatReconnectTask?.cancel()
         chatReconnectTask = nil
+        chatCooldownTask?.cancel()
+        chatCooldownTask = nil
         connection = .offline
         chat = []
         loginError = nil
+        isChatKicked = false
+        chatStatus = nil
+        chatSendDisabledUntil = nil
     }
 
+    /// Schedules a network-drop reconnect. A protocol kick deliberately does
+    /// NOT reconnect (§2.2): only the manual button does.
     private func scheduleChatReconnect() {
+        guard !isChatKicked else { return }
         guard chatReconnectTask == nil, let stream = currentStream else { return }
-        let hostContext = activeStreamID == nil && controlStreamID != nil
-        let token = hostContext
-            ? (stream.hostToken ?? "")
-            : (userTokens[stream.id]?.token ?? stream.guestToken)
+        let token = chatToken(for: stream)
         guard !token.isEmpty else { return }
         chatReconnectTask = Task { [weak self] in
             var attempt = 0
@@ -838,6 +984,109 @@ final class StreamsStore {
                 self.connectChat(streamID: stream.id, base: stream.base, token: token)
             }
         }
+    }
+
+    /// `chat_kicked` / WS close 1008: freeze the chat channel, do not
+    /// auto-reconnect (§2.2); audio and listening stay untouched.
+    private func markChatKicked(reason: String?) {
+        guard !isChatKicked else { return }
+        isChatKicked = true
+        chatReconnectTask?.cancel()
+        chatReconnectTask = nil
+        let socket = chatSocket
+        chatSocket = nil  // the state callback below must not auto-reconnect
+        socket?.finish()
+        connection = .offline
+        chatStatus = nil
+        chatSendDisabledUntil = nil
+        chatCooldownTask?.cancel()
+        chatCooldownTask = nil
+        lastError = reason ?? "Чат временно отключён за спам — нажмите «Переподключить чат», когда бан спадёт"
+    }
+
+    /// The banner's manual reconnect button: clears the kick mark and rejoins
+    /// the chat immediately.
+    func reconnectChatFromKick() {
+        guard let stream = currentStream else { return }
+        isChatKicked = false
+        chatStatus = nil
+        chatSendDisabledUntil = nil
+        chatCooldownTask?.cancel()
+        chatCooldownTask = nil
+        let token = chatToken(for: stream)
+        guard !token.isEmpty else {
+            loginError = StreamError.loginRequired.errorDescription
+            return
+        }
+        connectChat(streamID: stream.id, base: stream.base, token: token)
+    }
+
+    /// Handles a chat policy error from either transport (WS message or REST
+    /// fallback) so both paths honour the same UX contract (§2.2).
+    private func applyChatPolicyError(code: String, text: String?, retryAfterMs: Double?, serverTimeMs: Double?) {
+        switch code {
+        case "chat_too_long":
+            chatStatus = text ?? "Сообщение слишком длинное (максимум \(Self.chatMaxChars) символов)"
+        case "rate_limited", "chat_muted":
+            chatSendDisabledUntil = Self.chatCooldownDeadline(retryAfterMs: retryAfterMs, serverTimeMs: serverTimeMs)
+            chatCooldownKind = code == "rate_limited" ? .rateLimited : .muted
+            refreshChatCooldownText()
+            startChatCooldownTicker()
+        case "chat_kicked":
+            markChatKicked(reason: text ?? "Вас временно отключили от чата за спам")
+        default:
+            if let text, !text.isEmpty { lastError = text }
+        }
+    }
+
+    @ObservationIgnored private var chatCooldownKind: ChatCooldownKind?
+    private enum ChatCooldownKind { case rateLimited, muted }
+
+    /// Recomputes the under-input text from the remaining cooldown (the
+    /// countdown banner for `chat_muted`, «попробуйте через N c» for
+    /// `rate_limited`).
+    private func refreshChatCooldownText() {
+        guard let until = chatSendDisabledUntil else { return }
+        // Subtract the local margin so the number matches the server hint.
+        let seconds = max(Int(ceil(until.timeIntervalSinceNow - Self.chatCooldownMargin)), 0)
+        switch chatCooldownKind ?? .rateLimited {
+        case .rateLimited:
+            chatStatus = "Слишком часто — попробуйте через \(seconds) c"
+        case .muted:
+            chatStatus = "Вы не можете писать в чат ещё \(seconds) c"
+        }
+    }
+
+    /// Ticks the countdown once a second and releases the send lock when the
+    /// deadline lands, so the UI needs no timers of its own.
+    private func startChatCooldownTicker() {
+        chatCooldownTask?.cancel()
+        chatCooldownTask = Task { [weak self] in
+            while !Task.isCancelled {
+                try? await Task.sleep(nanoseconds: 1_000_000_000)
+                guard !Task.isCancelled, let self else { return }
+                guard self.chatSendDisabledUntil != nil else { return }
+                if self.chatSendDisabledUntil?.timeIntervalSinceNow ?? 0 <= 0 {
+                    self.chatSendDisabledUntil = nil
+                    self.chatCooldownKind = nil
+                    self.chatStatus = nil
+                    return
+                }
+                self.refreshChatCooldownText()
+            }
+        }
+    }
+
+    /// Input-field clamp used by the chat views on every keystroke: prevents
+    /// over-long sends (§2.2 hard limit 1000) and explains the cut under the
+    /// field instead of silently dropping characters. The hint is replaced by
+    /// the next policy error and cleared on a successful send.
+    func clampChatDraft(_ text: String) -> String {
+        let clamped = Self.clampedChatDraft(text)
+        if clamped != text {
+            chatStatus = "Длина сообщения ограничена \(Self.chatMaxChars) символами"
+        }
+        return clamped
     }
 
     func login(nick: String) async {
@@ -877,8 +1126,19 @@ final class StreamsStore {
     }
 
     func sendChat(_ text: String) {
-        let value = text.trimmed
+        // Belt and braces: the view clamps the field, the store enforces the
+        // 1000-rune limit so an over-long paste can never hit the server (§2.2).
+        let value = Self.clampedChatDraft(text.trimmed)
         guard !value.isEmpty, let stream = currentStream else { return }
+        if isChatKicked {
+            chatStatus = "Чат отключён за спам — используйте «Переподключить чат»"
+            return
+        }
+        if isChatCoolingDown {
+            // Keep the countdown where it is; the button is disabled anyway.
+            refreshChatCooldownText()
+            return
+        }
         let token: String?
         if activeStreamID == nil, controlStreamID != nil {
             token = stream.hostToken
@@ -908,6 +1168,11 @@ final class StreamsStore {
                    let message = try? StreamJSON.decoder.decode(StreamChatMessage.self, from: data) {
                     self.appendChat(message)
                 }
+                self.chatStatus = nil
+            } catch StreamError.chatPolicy(let code, let reason, let retryAfterMs) {
+                // REST fallback reports the same policy as the socket (§2.1),
+                // with `Retry-After` mapped into retryAfterMs by validate().
+                self.applyChatPolicyError(code: code, text: reason, retryAfterMs: retryAfterMs, serverTimeMs: nil)
             } catch {
                 self.lastError = error.localizedDescription
             }
@@ -916,6 +1181,9 @@ final class StreamsStore {
 
     private func appendChat(_ message: StreamChatMessage) {
         guard !chat.contains(where: { $0.id == message.id }) else { return }
+        // The server echoed our own message: whatever policy error was showing
+        // under the input is behind us now.
+        if isOwn(message) { chatStatus = nil }
         chat.append(message)
         if chat.count > 400 { chat.removeFirst(chat.count - 400) }
     }
@@ -969,6 +1237,8 @@ final class StreamsStore {
             if let flag = message.live {
                 live = flag
                 if flag, listeningStreamID != nil {
+                    // A new live phase starts a fresh recovery budget.
+                    resetLiveRecoveryBudget()
                     startListening(force: true)
                 }
             }
@@ -976,6 +1246,15 @@ final class StreamsStore {
         case .ended:
             handleEnded(message.message)
         case .error:
+            if let code = message.errorCode, Self.chatPolicyCodes.contains(code) {
+                applyChatPolicyError(
+                    code: code,
+                    text: message.message,
+                    retryAfterMs: message.retryAfterMs,
+                    serverTimeMs: message.serverTimeMs
+                )
+                return
+            }
             if message.errorCode == "login_required" {
                 loginError = StreamError.loginRequired.errorDescription
             } else if let text = message.message, !text.isEmpty {
@@ -1008,6 +1287,9 @@ final class StreamsStore {
         }
         if listeningStreamID == id {
             listeningStreamID = nil
+            recoveryTask?.cancel()
+            recoveryTask = nil
+            resetLiveRecoveryBudget()
             playerRef?.exitLiveStreamMode()
         }
         if activeStreamID == id {
@@ -1172,7 +1454,9 @@ final class StreamsStore {
         return (try? JSONSerialization.jsonObject(with: data) as? [String: Any]) ?? [:]
     }
 
-    private static func validate(_ data: Data, _ response: URLResponse) throws {
+    /// Shared with the tests: REST error mapping for the chat policy (§2.1)
+    /// must mirror the WS error messages.
+    static func validate(_ data: Data, _ response: URLResponse) throws {
         guard let http = response as? HTTPURLResponse else {
             throw StreamError.network("нет ответа HTTP")
         }
@@ -1183,6 +1467,17 @@ final class StreamsStore {
             let obj = (try? JSONSerialization.jsonObject(with: data) as? [String: Any]) ?? nil
             let code = obj?["error"] as? String
             let message = obj?["message"] as? String
+            // Chat policy rejections keep their code + cooldown so the UI can
+            // honour §2.2 identically to the WS path; REST reports the wait in
+            // the `Retry-After` header (seconds) or a `retryAfter` field (ms).
+            if let code, StreamsStore.chatPolicyCodes.contains(code) {
+                var retryAfterMs = (obj?["retryAfter"] as? Double) ?? (obj?["retryAfter"] as? Int).map(Double.init)
+                if retryAfterMs == nil, let header = http.value(forHTTPHeaderField: "Retry-After"),
+                   let seconds = Double(header) {
+                    retryAfterMs = seconds * 1000
+                }
+                throw StreamError.chatPolicy(code: code, message: message, retryAfterMs: retryAfterMs)
+            }
             if http.statusCode == 409 || code == "nick_taken" {
                 throw StreamError.nickTaken
             }

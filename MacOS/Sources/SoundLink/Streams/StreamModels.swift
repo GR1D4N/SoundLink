@@ -190,6 +190,18 @@ struct StreamSocketMessage: @unchecked Sendable {
     var message: String? { raw["message"] as? String }
     var errorCode: String? { raw["code"] as? String }
     var deletedID: String? { raw["id"] as? String }
+    /// `retryAfter` for chat policy errors (§2.2), in milliseconds. JSON numbers
+    /// bridge through NSNumber, so both scalar shapes are accepted.
+    var retryAfterMs: Double? {
+        if let d = raw["retryAfter"] as? Double { return d }
+        return (raw["retryAfter"] as? Int).map(Double.init)
+    }
+    /// Server wall clock in unix ms, when the message carries one. Cooldowns
+    /// derived from it survive a skewed local clock.
+    var serverTimeMs: Double? {
+        if let d = raw["serverTime"] as? Double { return d }
+        return (raw["serverTime"] as? Int).map(Double.init)
+    }
 
     var stream: StreamPublic? {
         guard let obj = raw["stream"] as? [String: Any],

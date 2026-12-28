@@ -64,6 +64,10 @@ final class LibraryStore {
     }
     private(set) var isAdding: Bool = false
     private(set) var toast: Toast?
+    /// Last `library.json` save failure. Persistence errors are surfaced as a
+    /// toast plus this state flag instead of dying on a crash dialog or being
+    /// silently dropped.
+    private(set) var lastSaveError: String?
     /// False until the background initial `library.json` load has been applied.
     private(set) var isLibraryLoaded: Bool = false
     /// Tracks currently checked via their numbers in the content list.
@@ -291,6 +295,13 @@ final class LibraryStore {
 
     private func finishLoadingLibrary(_ loaded: LibraryPersistence.LoadedLibrary) {
         loadTask = nil
+        if let quarantined = loaded.movedCorruptFile {
+            // The user must learn why the library looks empty: the unreadable
+            // file was preserved on disk instead of being overwritten.
+            showToast("Файл библиотеки повреждён — копия сохранена: \(quarantined.lastPathComponent). Библиотека начата пустой", error: true)
+            isLibraryLoaded = true
+            return
+        }
         guard loaded.didLoad else {
             isLibraryLoaded = true
             return
@@ -348,8 +359,17 @@ final class LibraryStore {
         needsSave = false
         let snapshot = library
         let url = AppPaths.libraryURL
-        saveQueue.async {
-            LibraryPersistence.write(snapshot, to: url)
+        saveQueue.async { [weak self] in
+            do {
+                try LibraryPersistence.write(snapshot, to: url)
+            } catch {
+                // No silent try?: record and toast the failure (the .bak keeps
+                // the previous library recoverable).
+                NSLog("SoundLink: failed to save library.json: \(error)")
+                Task { @MainActor [weak self] in
+                    self?.noteSaveError(error)
+                }
+            }
         }
     }
 
@@ -361,11 +381,30 @@ final class LibraryStore {
         let snapshot = needsSave ? library : nil
         needsSave = false
         let url = AppPaths.libraryURL
-        saveQueue.sync {
-            if let snapshot {
-                LibraryPersistence.write(snapshot, to: url)
+        // Barrier-async + timed semaphore instead of `sync`: waiting on an
+        // unbounded disk write during termination could hang the app forever
+        // (and `sync` from the main actor is exactly how such deadlocks grow).
+        // Two seconds covers a healthy write; beyond that we log and let the OS
+        // reap the process — the previous file plus `.bak` remain intact.
+        let done = DispatchSemaphore(value: 0)
+        saveQueue.async(flags: .barrier) {
+            defer { done.signal() }
+            guard let snapshot else { return }
+            do {
+                try LibraryPersistence.write(snapshot, to: url)
+            } catch {
+                NSLog("SoundLink: library flush at termination failed: \(error)")
             }
         }
+        if done.wait(timeout: .now() + 2) == .timedOut {
+            NSLog("SoundLink: library save still running 2s after termination; continuing")
+        }
+    }
+
+    private func noteSaveError(_ error: Error) {
+        let message = "Не удалось сохранить библиотеку: \(error.localizedDescription)"
+        lastSaveError = message
+        showToast(message, error: true)
     }
 
     // MARK: - View data

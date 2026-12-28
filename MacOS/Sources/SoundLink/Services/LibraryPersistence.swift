@@ -1,4 +1,5 @@
 import Foundation
+import os
 
 /// Disk-facing half of the local library: reading/repairing `library.json`,
 /// canonical link identity and atomic writes.
@@ -7,6 +8,8 @@ import Foundation
 /// can run load/save on background queues (`Task.detached`, the save queue)
 /// without hopping back to the main actor.
 enum LibraryPersistence {
+    private static let log = Logger(subsystem: "com.soundlink.app", category: "library")
+
     /// Result of one `library.json` read: the repaired library plus the facts
     /// the store needs for its toasts and follow-up save.
     struct LoadedLibrary: Sendable {
@@ -15,6 +18,10 @@ enum LibraryPersistence {
         let missingLocal: Int
         let hadNestedPlaylists: Bool
         let didLoad: Bool
+        /// When the file existed but could not be decoded, the quarantine
+        /// location it was moved to (the save path must not overwrite the only
+        /// evidence of what broke).
+        let movedCorruptFile: URL?
     }
 
     struct SanitizedLibrary: Sendable {
@@ -40,7 +47,7 @@ enum LibraryPersistence {
     /// Reads, decodes and repairs `library.json`.
     static func load(from url: URL) -> LoadedLibrary {
         guard let data = try? Data(contentsOf: url) else {
-            return LoadedLibrary(library: Library(), changed: false, missingLocal: 0, hadNestedPlaylists: false, didLoad: false)
+            return LoadedLibrary(library: Library(), changed: false, missingLocal: 0, hadNestedPlaylists: false, didLoad: false, movedCorruptFile: nil)
         }
         let decoder = JSONDecoder()
         decoder.dateDecodingStrategy = .custom { decoder in
@@ -61,11 +68,39 @@ enum LibraryPersistence {
                 changed: result.changed,
                 missingLocal: result.missingLocal,
                 hadNestedPlaylists: hadNestedPlaylists,
-                didLoad: true
+                didLoad: true,
+                movedCorruptFile: nil
             )
         } catch {
-            NSLog("SoundLink: failed to decode library.json: \(error)")
-            return LoadedLibrary(library: Library(), changed: false, missingLocal: 0, hadNestedPlaylists: false, didLoad: false)
+            log.error("failed to decode library.json: \(error, privacy: .public)")
+            // Quarantine the unreadable file before continuing with an empty
+            // library: otherwise the first autosave atomically replaces it and
+            // the evidence (and any half-recoverable JSON) is gone forever.
+            let quarantined = quarantineCorrupt(url)
+            return LoadedLibrary(library: Library(), changed: false, missingLocal: 0, hadNestedPlaylists: false, didLoad: false, movedCorruptFile: quarantined)
+        }
+    }
+
+    /// `library.json` → `library.json.corrupt-<unixts>` via rename. Returns nil
+    /// when nothing could be moved (file vanished or the rename failed).
+    private static func quarantineCorrupt(_ url: URL, at now: Date = Date()) -> URL? {
+        let fm = FileManager.default
+        guard fm.fileExists(atPath: url.path) else { return nil }
+        let stamp = Int(now.timeIntervalSince1970)
+        // Two corrupt loads within the same second would collide on the name;
+        // a counter keeps every earlier quarantine intact.
+        var target = url.appendingPathExtension("corrupt-\(stamp)")
+        var attempt = 1
+        while fm.fileExists(atPath: target.path) {
+            target = url.appendingPathExtension("corrupt-\(stamp)-\(attempt)")
+            attempt += 1
+        }
+        do {
+            try fm.moveItem(at: url, to: target)
+            return target
+        } catch {
+            log.error("could not quarantine corrupt library: \(error, privacy: .public)")
+            return nil
         }
     }
 
@@ -144,18 +179,35 @@ enum LibraryPersistence {
 
     // MARK: - Write
 
-    static func write(_ library: Library, to url: URL) {
+    /// Persists `library.json` atomically. Throws so callers can surface the
+    /// failure instead of swallowing it — a silently lost library is exactly
+    /// what the backup generation exists to soften.
+    static func write(_ library: Library, to url: URL) throws {
         let encoder = JSONEncoder()
         encoder.dateEncodingStrategy = .custom { date, encoder in
             var container = encoder.singleValueContainer()
             try container.encode(isoFractional.string(from: date))
         }
         encoder.outputFormatting = [.prettyPrinted, .sortedKeys, .withoutEscapingSlashes]
+        let data = try encoder.encode(library)
+        backUpExistingLibrary(at: url)
+        try data.write(to: url, options: .atomic)
+    }
+
+    /// Renames the previous `library.json` to `library.json.bak` before it is
+    /// overwritten (one generation is enough for a manual recovery). A failed
+    /// backup must not block the save itself — `.atomic` still guarantees the
+    /// destination is replaced as a unit, only the fallback copy is lost.
+    private static func backUpExistingLibrary(at url: URL, fm: FileManager = .default) {
+        let backup = url.appendingPathExtension("bak")
+        guard fm.fileExists(atPath: url.path) else { return }
         do {
-            let data = try encoder.encode(library)
-            try data.write(to: url, options: .atomic)
+            if fm.fileExists(atPath: backup.path) {
+                try fm.removeItem(at: backup)
+            }
+            try fm.moveItem(at: url, to: backup)
         } catch {
-            NSLog("SoundLink: failed to save library.json: \(error)")
+            log.error("library backup rename failed: \(error, privacy: .public)")
         }
     }
 

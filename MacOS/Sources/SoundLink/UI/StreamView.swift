@@ -172,9 +172,43 @@ struct StreamView: View {
 
     private var chatPanel: some View {
         VStack(spacing: 0) {
+            // §2.2: a spam-kicked chat reconnects only manually; audio keeps playing.
+            if streams.isChatKicked {
+                ChatKickedBanner()
+            }
+            // The live-listener recovery budget is spent: offer the manual rejoin.
+            if streams.liveRecoveryFailed {
+                HStack(spacing: 10) {
+                    Image(systemName: "speaker.wave.2.slash.fill")
+                        .font(.system(size: 12, weight: .semibold))
+                        .foregroundStyle(Theme.danger)
+                    Text("Звук трансляции потерян — автоматические переподключения исчерпаны")
+                        .font(.system(size: 12, weight: .medium))
+                        .foregroundStyle(Theme.text)
+                    Spacer()
+                    Button {
+                        streams.retryLiveAudio()
+                    } label: {
+                        Text("Подновить звук")
+                            .font(.system(size: 11.5, weight: .semibold))
+                            .foregroundStyle(.white)
+                            .padding(.horizontal, 12)
+                            .frame(height: 28)
+                            .glassCapsule(tint: Theme.accentTint, interactive: true)
+                            .contentShape(Capsule())
+                    }
+                    .buttonStyle(.plain)
+                    .focusEffectDisabled()
+                }
+                .padding(.horizontal, 14)
+                .padding(.vertical, 10)
+                .background(RoundedRectangle(cornerRadius: 10, style: .continuous).fill(Color.white.opacity(0.05)))
+                .padding(.horizontal, 16)
+                .padding(.top, 10)
+            }
             messageList
                 .padding(.top, 12)
-            inputRow
+            inputArea
                 .padding(.horizontal, 20)
                 .padding(.top, 8)
                 .padding(.bottom, 10)
@@ -216,6 +250,38 @@ struct StreamView: View {
         }
     }
 
+    private var inputArea: some View {
+        VStack(alignment: .leading, spacing: 4) {
+            HStack(spacing: 8) {
+                inputRow
+                // §2.2: a counter appears as the draft approaches the hard limit.
+                if draftChars > Self.chatCounterThreshold {
+                    Text("\(draftChars)/\(StreamsStore.chatMaxChars)")
+                        .font(.system(size: 11, weight: .medium))
+                        .monospacedDigit()
+                        .foregroundStyle(draftAtLimit ? Theme.danger : Theme.textTertiary)
+                        .transition(.opacity)
+                }
+            }
+            // Server rejection / live cooldown shown under the input.
+            if let status = streams.chatStatus {
+                Text(status)
+                    .font(.system(size: 11.5))
+                    .foregroundStyle(Theme.danger)
+                    .lineLimit(2)
+            }
+        }
+    }
+
+    private var draftChars: Int { draft.unicodeScalars.count }
+    private var draftAtLimit: Bool { draftChars >= StreamsStore.chatMaxChars }
+    /// Show the counter once the draft is within 10% of the limit.
+    private static var chatCounterThreshold: Int { StreamsStore.chatMaxChars * 9 / 10 }
+
+    private var sendDisabled: Bool {
+        draft.trimmed.isEmpty || !streams.canSendChat || draftAtLimit
+    }
+
     private var inputRow: some View {
         HStack(spacing: 10) {
             TextField("Сообщение…", text: $draft)
@@ -224,6 +290,10 @@ struct StreamView: View {
                 .foregroundStyle(Theme.text)
                 .focused($draftFocused)
                 .onSubmit { send() }
+                .onChange(of: draft) { _, newValue in
+                    let clamped = streams.clampChatDraft(newValue)
+                    if clamped != newValue { draft = clamped }
+                }
                 .padding(.horizontal, 14)
                 .frame(height: 40)
                 .glassCapsule(tint: draftFocused ? Theme.accent.opacity(0.18) : nil)
@@ -233,20 +303,58 @@ struct StreamView: View {
             Button(action: send) {
                 Image(systemName: "arrow.up.circle.fill")
                     .font(.system(size: 24, weight: .semibold))
-                    .foregroundStyle(draft.trimmed.isEmpty ? Theme.textTertiary : Theme.accent)
+                    .foregroundStyle(sendDisabled ? Theme.textTertiary : Theme.accent)
             }
             .buttonStyle(.plain)
             .focusEffectDisabled()
-            .disabled(draft.trimmed.isEmpty)
-            .help("Отправить (Enter)")
+            .disabled(sendDisabled)
+            .help(streams.isChatKicked
+                  ? "Чат отключён за спам — переподключитесь вручную"
+                  : streams.isChatCoolingDown ? "Подождите окончания кулдауна" : "Отправить (Enter)")
         }
     }
 
     private func send() {
         let value = draft
-        guard !value.trimmed.isEmpty else { return }
+        guard !value.trimmed.isEmpty, streams.canSendChat, !draftAtLimit else { return }
         draft = ""
         streams.sendChat(value)
+    }
+}
+
+/// Banner shown while a spam-kicked chat stays deliberately disconnected; the
+/// audio/listener is unaffected and reconnect is manual-only (§2.2).
+struct ChatKickedBanner: View {
+    @Environment(StreamsStore.self) private var streams
+
+    var body: some View {
+        HStack(spacing: 10) {
+            Image(systemName: "exclamationmark.bubble.fill")
+                .font(.system(size: 12, weight: .semibold))
+                .foregroundStyle(Theme.danger)
+            Text("Чат временно отключён за спам — переподключение только вручную")
+                .font(.system(size: 12, weight: .medium))
+                .foregroundStyle(Theme.text)
+            Spacer()
+            Button {
+                streams.reconnectChatFromKick()
+            } label: {
+                Text("Переподключить чат")
+                    .font(.system(size: 11.5, weight: .semibold))
+                    .foregroundStyle(.white)
+                    .padding(.horizontal, 12)
+                    .frame(height: 28)
+                    .glassCapsule(tint: Theme.accentTint, interactive: true)
+                    .contentShape(Capsule())
+            }
+            .buttonStyle(.plain)
+            .focusEffectDisabled()
+        }
+        .padding(.horizontal, 14)
+        .padding(.vertical, 10)
+        .background(RoundedRectangle(cornerRadius: 10, style: .continuous).fill(Color.white.opacity(0.05)))
+        .padding(.horizontal, 16)
+        .padding(.top, 10)
     }
 }
 

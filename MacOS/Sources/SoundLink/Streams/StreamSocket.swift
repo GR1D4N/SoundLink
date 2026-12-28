@@ -27,6 +27,10 @@ final class StreamSocket: NSObject, URLSessionWebSocketDelegate {
 
     var onMessage: ((StreamSocketMessage) -> Void)?
     var onStateChange: ((State) -> Void)?
+    /// Reports the close frame the peer sent, when one arrived. The store needs
+    /// the code to tell a policy-protocol chat ban (1008) from a plain network
+    /// drop; a normal `finish()` never fires it.
+    var onCloseCode: ((URLSessionWebSocketTask.CloseCode, String?) -> Void)?
 
     init(url: URL, token: String) {
         self.url = url
@@ -147,6 +151,17 @@ final class StreamSocket: NSObject, URLSessionWebSocketDelegate {
         Task { @MainActor in
             guard !self.stopped else { return }
             self.onStateChange?(.connected)
+        }
+    }
+
+    // The server closes a spam-kicked chat with 1008; the reason text (e.g.
+    // "chat_spam") distinguishes it from a network failure the store would
+    // otherwise auto-reconnect.
+    nonisolated func urlSession(_ session: URLSession, webSocketTask: URLSessionWebSocketTask, didCloseWith closeCode: URLSessionWebSocketTask.CloseCode, reason: Data?) {
+        let text = reason.flatMap { String(data: $0, encoding: .utf8) }
+        Task { @MainActor in
+            guard !self.stopped else { return }
+            self.onCloseCode?(closeCode, text)
         }
     }
 

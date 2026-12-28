@@ -155,7 +155,7 @@ final class LibraryPersistenceTests: XCTestCase {
         let library = Library(tracks: [track], playlists: [playlist])
         let url = tempDir.appendingPathComponent("library.json")
 
-        LibraryPersistence.write(library, to: url)
+        try LibraryPersistence.write(library, to: url)
         let loaded = LibraryPersistence.load(from: url)
 
         XCTAssertTrue(loaded.didLoad)
@@ -168,6 +168,7 @@ final class LibraryPersistenceTests: XCTestCase {
     func testLoadMissingFileIsNotAnError() {
         let loaded = LibraryPersistence.load(from: tempDir.appendingPathComponent("absent.json"))
         XCTAssertFalse(loaded.didLoad)
+        XCTAssertNil(loaded.movedCorruptFile)
         XCTAssertTrue(loaded.library.tracks.isEmpty)
     }
 
@@ -176,7 +177,7 @@ final class LibraryPersistenceTests: XCTestCase {
         let missing = tempDir.appendingPathComponent("gone.mp3").path
         let track = Track(title: "Gone", sourceURL: missing, source: "Local", addedAt: date)
         let url = tempDir.appendingPathComponent("library.json")
-        LibraryPersistence.write(Library(tracks: [track]), to: url)
+        try LibraryPersistence.write(Library(tracks: [track]), to: url)
 
         let loaded = LibraryPersistence.load(from: url)
 
@@ -184,5 +185,53 @@ final class LibraryPersistenceTests: XCTestCase {
         XCTAssertTrue(loaded.changed)
         XCTAssertEqual(loaded.missingLocal, 1)
         XCTAssertTrue(loaded.library.tracks.isEmpty)
+    }
+
+    // MARK: - Durability: backup generation
+
+    func testWriteKeepsOneBackupGeneration() throws {
+        let url = tempDir.appendingPathComponent("library.json")
+        let backup = url.appendingPathExtension("bak")
+        let first = Track(title: "First", sourceURL: "https://example.com/1.mp3")
+        let second = Track(title: "Second", sourceURL: "https://example.com/2.mp3")
+
+        // First save: nothing to back up yet.
+        try LibraryPersistence.write(Library(tracks: [first]), to: url)
+        XCTAssertFalse(FileManager.default.fileExists(atPath: backup.path))
+
+        // Second save renames the previous `library.json` into `.bak`.
+        try LibraryPersistence.write(Library(tracks: [second]), to: url)
+        XCTAssertTrue(FileManager.default.fileExists(atPath: backup.path))
+        let backed = LibraryPersistence.load(from: backup)
+        XCTAssertEqual(backed.library.tracks.map(\.id), [first.id])
+
+        // A third save rotates: only the immediately-prior library remains.
+        let third = Track(title: "Third", sourceURL: "https://example.com/3.mp3")
+        try LibraryPersistence.write(Library(tracks: [third]), to: url)
+        let rotated = LibraryPersistence.load(from: backup)
+        XCTAssertEqual(rotated.library.tracks.map(\.id), [second.id])
+    }
+
+    // MARK: - Durability: corrupt quarantine
+
+    func testCorruptFileIsQuarantinedNotOverwritten() throws {
+        let url = tempDir.appendingPathComponent("library.json")
+        // `write` emits valid JSON, so build an undecodable file by hand.
+        try Data("{ this is not a library }".utf8).write(to: url)
+
+        let loaded = LibraryPersistence.load(from: url)
+        XCTAssertFalse(loaded.didLoad)
+        XCTAssertTrue(loaded.library.tracks.isEmpty)
+        // The unreadable bytes were moved aside, not deleted.
+        guard let quarantined = loaded.movedCorruptFile else { return XCTFail("expected a quarantine path") }
+        XCTAssertTrue(quarantined.lastPathComponent.hasPrefix("library.json.corrupt-"))
+        XCTAssertFalse(FileManager.default.fileExists(atPath: url.path))
+        XCTAssertEqual(try Data(contentsOf: quarantined), Data("{ this is not a library }".utf8))
+
+        // A save after the quarantine must not clobber the quarantined evidence.
+        let fresh = Track(title: "Fresh", sourceURL: "https://example.com/fresh.mp3")
+        try LibraryPersistence.write(Library(tracks: [fresh]), to: url)
+        XCTAssertTrue(FileManager.default.fileExists(atPath: quarantined.path))
+        XCTAssertEqual(LibraryPersistence.load(from: url).library.tracks.map(\.id), [fresh.id])
     }
 }

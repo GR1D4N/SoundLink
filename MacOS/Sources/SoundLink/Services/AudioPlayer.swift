@@ -12,6 +12,11 @@ final class AudioPlayer {
     private(set) var currentTrack: Track?
     private(set) var isPlaying: Bool = false
     private(set) var isLoading: Bool = false
+    /// True while the current item is starved (`playbackStalled` /
+    /// `isPlaybackBufferEmpty`). Room sync must not fire corrective seeks
+    /// during a stall — they race the player's own recovery — and the load
+    /// spinner is held for the duration as the buffering hint.
+    private(set) var isStalling: Bool = false
     var currentTime: Double = 0
     private(set) var duration: Double = 0
     /// Single repeat mode: loop the current track.
@@ -64,6 +69,15 @@ final class AudioPlayer {
     @ObservationIgnored private var roomFreshAttempted = false
     /// Playback position to restore once a freshly resolved stream becomes ready.
     @ObservationIgnored private var resumeAfterReload: Double?
+    /// Item-scoped stall notification token; replaced on every `observeItem`.
+    @ObservationIgnored private var stallTokens: [Any] = []
+    /// KVO on the two buffer flags (`PlaybackStalled` has no Swift property,
+    /// hence the notification above alongside these observations).
+    @ObservationIgnored private var bufferEmptyObservation: NSKeyValueObservation?
+    @ObservationIgnored private var likelyKeepUpObservation: NSKeyValueObservation?
+    /// True while `isLoading` is being held up purely by a stall, so the flag
+    /// release does not clobber a load that is genuinely in flight.
+    @ObservationIgnored private var stallHoldsLoadingFlag = false
 
     // MARK: Playback mode
     //
@@ -240,6 +254,13 @@ final class AudioPlayer {
         roomRetryTask = nil
         statusObservation?.invalidate()
         statusObservation = nil
+        stallTokens.forEach { NotificationCenter.default.removeObserver($0) }
+        stallTokens.removeAll()
+        bufferEmptyObservation?.invalidate()
+        bufferEmptyObservation = nil
+        likelyKeepUpObservation?.invalidate()
+        likelyKeepUpObservation = nil
+        clearStallState()
         player.pause()
         player.replaceCurrentItem(with: nil)
         currentTrack = nil
@@ -507,6 +528,9 @@ final class AudioPlayer {
             streamRetryAttempts = 0
             roomFreshAttempted = false
         }
+        // A new item owns `isLoading` from here on; drop any stall hold the
+        // previous item set on it.
+        clearStallState()
 
         loadTask?.cancel()
         roomRetryTask?.cancel()
@@ -546,7 +570,9 @@ final class AudioPlayer {
                 let watchdog: UInt64 = self.isRoomMode ? 35 : 20
                 try? await Task.sleep(nanoseconds: watchdog * 1_000_000_000)
                 guard !Task.isCancelled else { return }
-                if self.currentTrack?.id == trackID, self.isLoading {
+                // A stall also raises `isLoading`; do not treat a playing
+                // (but starved) item as a hung load.
+                if self.currentTrack?.id == trackID, self.isLoading, !self.isStalling {
                     if self.isRoomMode, self.scheduleRoomRetry(trackID: trackID, action: .sameURL) { return }
                     self.fail(message: "Поток не отвечает уже \(watchdog) секунд. Проверьте подключение к интернету и попробуйте снова.")
                 }
@@ -665,6 +691,7 @@ final class AudioPlayer {
     }
 
     private func observeItem(_ item: AVPlayerItem, trackID: UUID) {
+        observeStallFlags(for: item, trackID: trackID)
         statusObservation?.invalidate()
         statusObservation = item.observe(\.status, options: [.new]) { [weak self] item, _ in
             let status = item.status
@@ -695,6 +722,83 @@ final class AudioPlayer {
                 }
             }
         }
+    }
+
+    /// Stall/buffer observations for one item, following the file's existing
+    /// style: `AVPlayerItemPlaybackStalled` via NotificationCenter (like
+    /// `setupItemNotifications`) and the two KVO-compliant buffer flags via
+    /// `NSKeyValueObservation` (like `status`). Every callback pins the item
+    /// identity so a late event from a replaced item cannot touch the new one.
+    private func observeStallFlags(for item: AVPlayerItem, trackID: UUID) {
+        stallTokens.forEach { NotificationCenter.default.removeObserver($0) }
+        stallTokens.removeAll()
+        bufferEmptyObservation?.invalidate()
+        likelyKeepUpObservation?.invalidate()
+
+        NotificationCenter.default
+            .addObserver(forName: .AVPlayerItemPlaybackStalled, object: item, queue: .main) { [weak self] _ in
+                Task { @MainActor [weak self] in
+                    guard let self, self.currentTrack?.id == trackID,
+                          self.player.currentItem === item else { return }
+                    self.beginStall(why: "stalled")
+                }
+            }
+            .store(in: &stallTokens)
+
+        bufferEmptyObservation = item.observe(\.isPlaybackBufferEmpty, options: [.new]) { [weak self] observed, change in
+            let empty = change.newValue ?? observed.isPlaybackBufferEmpty
+            Task { @MainActor [weak self] in
+                guard let self, self.currentTrack?.id == trackID,
+                      self.player.currentItem === observed else { return }
+                if empty {
+                    self.beginStall(why: "buffer empty")
+                } else {
+                    self.endStallIfRecovered(observed)
+                }
+            }
+        }
+        likelyKeepUpObservation = item.observe(\.isPlaybackLikelyToKeepUp, options: [.new]) { [weak self] observed, change in
+            let keepUp = change.newValue ?? observed.isPlaybackLikelyToKeepUp
+            Task { @MainActor [weak self] in
+                guard let self, self.currentTrack?.id == trackID,
+                      self.player.currentItem === observed else { return }
+                guard keepUp else { return }
+                self.endStallIfRecovered(observed)
+            }
+        }
+    }
+
+    /// Buffer starvation bookkeeping. While an item is stalling we hold the
+    /// loading flag so the player bar shows its buffering spinner and the room
+    /// projection defers every corrective seek until playback resumes; one
+    /// resync to the live server position follows as soon as it clears.
+    private func beginStall(why: String) {
+        guard currentTrack != nil, !isStalling else { return }
+        isStalling = true
+        NSLog("SoundLink: playback stalling (%@)", why)
+        if !isLoading {
+            isLoading = true
+            stallHoldsLoadingFlag = true
+        }
+    }
+
+    private func endStallIfRecovered(_ item: AVPlayerItem) {
+        guard isStalling, item.status == .readyToPlay else { return }
+        guard !item.isPlaybackBufferEmpty, item.isPlaybackLikelyToKeepUp else { return }
+        endStall()
+    }
+
+    private func endStall() {
+        isStalling = false
+        if stallHoldsLoadingFlag { isLoading = false }
+        stallHoldsLoadingFlag = false
+    }
+
+    /// Drops the stall flags when the item changes; `isLoading` afterwards is
+    /// owned by whatever load is in flight.
+    private func clearStallState() {
+        if isStalling { isStalling = false }
+        stallHoldsLoadingFlag = false
     }
 
     private func handleItemFailure(trackID: UUID, error: Error?, item: AVPlayerItem?) {
@@ -853,6 +957,7 @@ final class AudioPlayer {
         // Drop the failed item so its late notifications/ticks cannot leak into the next load.
         player.replaceCurrentItem(with: nil)
         resumeAfterReload = nil
+        clearStallState()
 
         // Auto-skip: a playback error moves on to the next queue item instead of stopping.
         // In a room the server transport keeps its own clock; a client-local load
@@ -966,6 +1071,12 @@ final class AudioPlayer {
 
     private func handleTick(_ seconds: Double) {
         guard isPlaying, seconds.isFinite, seconds >= 0 else { return }
+
+        // Safety net: a missed LikelyToKeepUp callback must not leave the stall
+        // flag (and the loading spinner) stuck once time advances again.
+        if isStalling, let item = player.currentItem {
+            endStallIfRecovered(item)
+        }
 
         // Some CDN streams (YouTube via yt-dlp) report a container timeline far longer than the
         // real track (e.g. 2× the metadata duration), so AVPlayer never reaches its own end at

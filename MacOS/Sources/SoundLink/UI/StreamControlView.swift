@@ -365,30 +365,56 @@ struct StreamControlView: View {
             .padding(.top, 14)
             .padding(.bottom, 8)
 
+            if streams.isChatKicked {
+                ChatKickedBanner()
+            }
+
             messageList
 
             VStack(spacing: 6) {
-                HStack(spacing: 10) {
-                    TextField("Сообщение…", text: $draft)
-                        .textFieldStyle(.plain)
-                        .font(.system(size: 13))
-                        .foregroundStyle(Theme.text)
-                        .focused($draftFocused)
-                        .onSubmit { send() }
-                        .padding(.horizontal, 14)
-                        .frame(height: 40)
-                        .glassCapsule(tint: draftFocused ? Theme.accent.opacity(0.18) : nil)
-                        .overlay(
-                            Capsule().strokeBorder(draftFocused ? Theme.accent.opacity(0.7) : Color.clear, lineWidth: 1)
-                        )
-                    Button(action: send) {
-                        Image(systemName: "arrow.up.circle.fill")
-                            .font(.system(size: 24, weight: .semibold))
-                            .foregroundStyle(draft.trimmed.isEmpty ? Theme.textTertiary : Theme.accent)
+                HStack(spacing: 8) {
+                    HStack(spacing: 10) {
+                        TextField("Сообщение…", text: $draft)
+                            .textFieldStyle(.plain)
+                            .font(.system(size: 13))
+                            .foregroundStyle(Theme.text)
+                            .focused($draftFocused)
+                            .onSubmit { send() }
+                            .onChange(of: draft) { _, newValue in
+                                let clamped = streams.clampChatDraft(newValue)
+                                if clamped != newValue { draft = clamped }
+                            }
+                            .padding(.horizontal, 14)
+                            .frame(height: 40)
+                            .glassCapsule(tint: draftFocused ? Theme.accent.opacity(0.18) : nil)
+                            .overlay(
+                                Capsule().strokeBorder(draftFocused ? Theme.accent.opacity(0.7) : Color.clear, lineWidth: 1)
+                            )
+                        Button(action: send) {
+                            Image(systemName: "arrow.up.circle.fill")
+                                .font(.system(size: 24, weight: .semibold))
+                                .foregroundStyle(sendDisabled ? Theme.textTertiary : Theme.accent)
+                        }
+                        .buttonStyle(.plain)
+                        .focusEffectDisabled()
+                        .disabled(sendDisabled)
+                        .help(streams.isChatKicked
+                              ? "Чат отключён за спам — переподключитесь вручную"
+                              : streams.isChatCoolingDown ? "Подождите окончания кулдауна" : "Отправить")
                     }
-                    .buttonStyle(.plain)
-                    .focusEffectDisabled()
-                    .disabled(draft.trimmed.isEmpty)
+                    if draftChars > Self.chatCounterThreshold {
+                        Text("\(draftChars)/\(StreamsStore.chatMaxChars)")
+                            .font(.system(size: 11, weight: .medium))
+                            .monospacedDigit()
+                            .foregroundStyle(draftAtLimit ? Theme.danger : Theme.textTertiary)
+                    }
+                }
+                if let status = streams.chatStatus {
+                    Text(status)
+                        .font(.system(size: 11.5))
+                        .foregroundStyle(Theme.danger)
+                        .lineLimit(2)
+                        .frame(maxWidth: .infinity, alignment: .leading)
                 }
             }
             .padding(.horizontal, 16)
@@ -443,9 +469,16 @@ struct StreamControlView: View {
 
     private func send() {
         let value = draft
-        guard !value.trimmed.isEmpty else { return }
+        guard !value.trimmed.isEmpty, streams.canSendChat, !draftAtLimit else { return }
         draft = ""
         streams.sendChat(value)
+    }
+
+    private var draftChars: Int { draft.unicodeScalars.count }
+    private var draftAtLimit: Bool { draftChars >= StreamsStore.chatMaxChars }
+    private static var chatCounterThreshold: Int { StreamsStore.chatMaxChars * 9 / 10 }
+    private var sendDisabled: Bool {
+        draft.trimmed.isEmpty || !streams.canSendChat || draftAtLimit
     }
 
     private func endStream() {

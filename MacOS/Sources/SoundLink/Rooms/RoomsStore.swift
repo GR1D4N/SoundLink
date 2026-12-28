@@ -99,6 +99,11 @@ final class RoomsStore {
     @ObservationIgnored private var reconnectAttempts = 0
     @ObservationIgnored private var reconnectDeadline: Date?
     @ObservationIgnored private weak var playerRef: AudioPlayer?
+    /// Set while the player's buffer is starved. Corrective seeks during a stall
+    /// fight AVPlayer's own recovery, so they are deferred; the next reconcile
+    /// tick after the stall clears performs exactly one resync to the live
+    /// server position.
+    @ObservationIgnored private var resyncAfterStall = false
 
     private let roomsURL: URL
     private let saveQueue = DispatchQueue(label: "soundlink.rooms.persist")
@@ -260,6 +265,7 @@ final class RoomsStore {
         freshTicketRequests.removeAll()
         clearSelection()
         resetConnectionRetry()
+        resyncAfterStall = false
         connectSocket()
         startBackgroundTimers()
     }
@@ -285,6 +291,7 @@ final class RoomsStore {
         socket = nil
         connectAttempt = nil
         resetConnectionRetry()
+        resyncAfterStall = false
         pingTask?.cancel()
         reconcileTask?.cancel()
         playerRef?.exitRoomMode()
@@ -379,12 +386,26 @@ final class RoomsStore {
 
             // Client-resolved tracks: uploads for local audio, /tracks/add for links.
             var remoteSeeds: [Track] = []
+            var uploadFailures: [String] = []
             for track in localTracks {
                 if let file = localFiles[track.id] {
-                    _ = try? await upload(file: file, track: track, serverBase: server, roomID: room.id, token: hostToken)
+                    // A failed upload must not abort the whole create, but it
+                    // must not disappear either: collect the per-file reasons and
+                    // surface an aggregated warning at the end.
+                    do {
+                        _ = try await upload(file: file, track: track, serverBase: server, roomID: room.id, token: hostToken)
+                    } catch {
+                        uploadFailures.append("«\(track.displayTitle)»: \(error.localizedDescription)")
+                    }
                 } else {
                     remoteSeeds.append(track)
                 }
+            }
+            if !uploadFailures.isEmpty {
+                let shown = uploadFailures.prefix(3).joined(separator: "; ")
+                let more = uploadFailures.count > 3 ? " и ещё \(uploadFailures.count - 3)" : ""
+                let summary = "Не загружено \(Self.filesWord(uploadFailures.count)): \(shown)\(more)"
+                lastError = lastError.map { "\($0)\n\(summary)" } ?? summary
             }
             if !remoteSeeds.isEmpty {
                 let payload = try RoomJSON.encoder.encode(["tracks": remoteSeeds])
@@ -623,6 +644,17 @@ final class RoomsStore {
         guard order.count > 1, let current, order[0] == current else { return order }
         order.swapAt(0, Int.random(in: 1..<order.count))
         return order
+    }
+
+    /// Count + noun agreement for the create-room upload warning.
+    private static func filesWord(_ n: Int) -> String {
+        let mod10 = n % 10
+        let mod100 = n % 100
+        let word: String
+        if mod10 == 1 && mod100 != 11 { word = "файл" }
+        else if (2...4).contains(mod10) && !(12...14).contains(mod100) { word = "файла" }
+        else { word = "файлов" }
+        return "\(n) \(word)"
     }
 
     func toggleRepeat() {
@@ -875,7 +907,9 @@ final class RoomsStore {
         pingTask = Task { [weak self] in
             while !Task.isCancelled {
                 try? await Task.sleep(nanoseconds: 15_000_000_000)
-                guard let self else { continue }
+                // `return`, not `continue`: a deinitialised store must end the
+                // loop, otherwise the timer wakes forever with nobody to serve.
+                guard !Task.isCancelled, let self else { return }
                 guard self.connection == .online else {
                     self.pendingPongs.removeAll()
                     continue
@@ -896,19 +930,35 @@ final class RoomsStore {
         reconcileTask = Task { [weak self] in
             while !Task.isCancelled {
                 try? await Task.sleep(nanoseconds: 1_000_000_000)
-                self?.reconcile()
+                guard !Task.isCancelled, let self else { return }
+                self.reconcile()
             }
         }
     }
 
     /// Keeps AVPlayer within ~2.5 s of the authoritative transport position.
     private func reconcile() {
+        guard connection == .online, let player = playerRef, player.isRoomMode,
+              snapshot?.playback.status == "playing" else { return }
+        // While the buffer is starved the server clock still advances, so we
+        // must not chase it with seeks; mark the pending resync and wait for
+        // the stall to clear.
+        if player.isStalling {
+            resyncAfterStall = true
+            return
+        }
+        // One corrective seek the moment playback recovers, then resume normal
+        // drift checks. A load in flight owns the position, so leave it alone.
+        let serverPos = livePosition
+        if resyncAfterStall {
+            resyncAfterStall = false
+            if player.isPlaying { player.syncPosition(serverPos) }
+            return
+        }
         // Only while audio is actually playing locally: during loading, after a
         // failed load, or while paused, syncing the playhead would run the
         // progress timer forward with no sound behind it.
-        guard connection == .online, let player = playerRef, player.isRoomMode, player.isPlaying,
-              snapshot?.playback.status == "playing" else { return }
-        let serverPos = livePosition
+        guard player.isPlaying, !player.isLoading else { return }
         if abs(serverPos - player.currentTime) > 2.5 {
             player.syncPosition(serverPos)
         }
@@ -1005,6 +1055,8 @@ final class RoomsStore {
 
         // Track change: reload the item at the synced position.
         if let target, player.currentTrack?.id != target.id {
+            // The new item starts from a clean buffering slate.
+            resyncAfterStall = false
             player.enterRoomMode()
             player.playRoomTrack(target, queue: queueTracks, position: pb.position, autoPlay: pb.status == "playing")
             return
@@ -1016,22 +1068,29 @@ final class RoomsStore {
         player.enterRoomMode()
         player.syncRoomQueue(queueTracks)
         let serverPos = pb.status == "playing" ? livePosition : pb.position
+        // A starved buffer must not receive corrective seeks; mark the single
+        // resync for when the stall clears, but still apply transport state
+        // changes (pause/stop) right away — those are the server's commands,
+        // not drift corrections. (The track-change reload above is allowed for
+        // the same reason: it rebuilds the item.)
+        let deferSeeks = player.isStalling
+        if deferSeeks { resyncAfterStall = true }
         switch pb.status {
         case "playing":
             // A load/retry is already in flight: do not restart it from zero.
             if player.isLoading { return }
             if !player.isPlaying {
-                if abs(player.currentTime - serverPos) > 2.5 { player.syncPosition(serverPos) }
+                if !deferSeeks, abs(player.currentTime - serverPos) > 2.5 { player.syncPosition(serverPos) }
                 player.resumeFromRoom()
             } else if abs(player.currentTime - serverPos) > 2.5 {
-                player.syncPosition(serverPos)
+                if !deferSeeks { player.syncPosition(serverPos) }
             }
         case "stopped":
             if player.isPlaying { player.pauseFromRoom() }
-            player.syncPosition(0)
+            if !deferSeeks { player.syncPosition(0) }
         default: // paused
             if player.isPlaying { player.pauseFromRoom() }
-            if abs(player.currentTime - pb.position) > 2.5 { player.syncPosition(pb.position) }
+            if !deferSeeks, abs(player.currentTime - pb.position) > 2.5 { player.syncPosition(pb.position) }
         }
         _ = force
     }
