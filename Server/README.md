@@ -428,6 +428,13 @@ SL_ALLOW_PRIVATE_SOURCES=1 Scripts/run.sh      # + источники на 127.0
 TLS, redirect), затем освобождает yt-dlp guard-прокси, удаляет эфемерные
 трансляционные комнаты и сбрасывает состояние комнат на диск.
 
+### Тестовый деплой на бесплатном хостинге
+
+Для пробных прогонов без своего сервера (Fly.io, cloudflared-туннель с локальной
+машины, Northflank, Oracle Free) — см. [docs/deploy-test-hosting.md](../docs/deploy-test-hosting.md).
+Serverless-платформы (Vercel и т.п.) не подходят: серверу нужны долгоживущие
+WebSocket, фоновые тики комнат, постоянный диск и subprocess yt-dlp.
+
 ### Прод, одной командой (Docker + Caddy = автоматический HTTPS)
 
 ```bash

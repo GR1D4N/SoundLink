@@ -45,3 +45,5 @@ cd Server/deploy && ./deploy.sh soundlink.example.com
 ```
 
 Подробности, переменные окружения и схема безопасности — в [Server/README.md](Server/README.md).
+Быстрый тестовый деплой на бесплатных платформах (Fly.io, туннель, Northflank) —
+в [docs/deploy-test-hosting.md](docs/deploy-test-hosting.md).
