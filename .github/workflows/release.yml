@@ -12,7 +12,8 @@ permissions:
 
 jobs:
   macos:
-    runs-on: macos-15
+    # 26 SDK required to compile the Liquid Glass path; runtime floor stays 15.0.
+    runs-on: macos-26
     steps:
       - uses: actions/checkout@v4
 
