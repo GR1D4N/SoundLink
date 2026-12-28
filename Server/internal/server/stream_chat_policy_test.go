@@ -1,9 +1,9 @@
 package server
 
 import (
+	"bytes"
 	"encoding/json"
 	"fmt"
-	"net"
 	"net/http"
 	"strings"
 	"testing"
@@ -12,6 +12,7 @@ import (
 	"github.com/gorilla/websocket"
 
 	"soundlink/server/internal/config"
+	"soundlink/server/internal/stream"
 )
 
 func loginStream(e *testEnv, id, guest, nick string) string {
@@ -388,33 +389,48 @@ func TestStreamChatHubSlowClient(t *testing.T) {
 		cfg.ChatBurst = 0 // policy disabled: unlimited REST sends
 	})
 	id, host, guest, _ := createStream(e, "Тормоз")
-	viewer := dialStreamChatWS(e, id, guest) // never reads after the welcome
-	// Shrink the receive window so the server's write pump blocks quickly.
-	if tcp, ok := viewer.UnderlyingConn().(*net.TCPConn); ok {
-		_ = tcp.SetReadBuffer(4096)
-	}
+	viewer := dialStreamChatWS(e, id, guest) // keeps receiving while the synthetic peer stalls
+	defer viewer.Close()
 
-	payload := strings.Repeat("данные", 300) // ~1.8 KiB per frame
-	for i := 0; i < 600; i++ {
-		resp, body := e.do("POST", "/api/v1/streams/"+id+"/chat", host, map[string]any{"text": fmt.Sprintf("%d %s", i, payload)})
-		if resp.StatusCode != http.StatusCreated {
-			t.Fatalf("flood message %d: %d %+v", i, resp.StatusCode, body)
-		}
+	st, ok := e.app.stm.Get(id)
+	if !ok {
+		t.Fatal("stream not found")
 	}
+	wired := dialStreamChatWS(e, id, guest)
+	defer wired.Close()
+	// Synthetic chat client with a full, never-drained buffer: production
+	// broadcast must disconnect it instead of dropping frames. Runner-safe
+	// by construction — no kernel TCP tuning involved.
+	stalled := &chatClient{
+		hub:  e.app.chatHub,
+		conn: wired,
+		send: make(chan chatFrame, 2),
+		quit: make(chan struct{}),
+		st:   st,
+		role: stream.RoleGuest,
+		nick: "stalled",
+	}
+	stalled.send <- chatFrame{typ: websocket.TextMessage, data: []byte("{}")}
+	stalled.send <- chatFrame{typ: websocket.TextMessage, data: []byte("{}")}
+	e.app.chatHub.register(stalled)
 
-	_ = viewer.SetReadDeadline(time.Now().Add(10 * time.Second))
-	for {
-		_, _, err := viewer.ReadMessage()
-		if err == nil {
-			continue
-		}
-		if ne, ok := err.(net.Error); ok && ne.Timeout() {
-			t.Fatal("slow chat client was never disconnected")
-		}
-		break
+	e.app.chatHub.broadcast(id, map[string]any{"type": "presence", "listeners": 42})
+	if !stalled.closed.Load() {
+		t.Fatal("broadcast did not disconnect the saturated chat client")
 	}
-	// The hub itself stays healthy for everyone else.
-	if resp, _ := e.do("POST", "/api/v1/streams/"+id+"/chat", host, map[string]any{"text": "сервер жив"}); resp.StatusCode != http.StatusCreated {
-		t.Fatalf("hub unhealthy after slow-client close: %d", resp.StatusCode)
+	if resp, body := e.do("POST", "/api/v1/streams/"+id+"/chat", host, map[string]any{"text": "сервер жив"}); resp.StatusCode != http.StatusCreated {
+		t.Fatalf("hub unhealthy after slow-client close: %d %+v", resp.StatusCode, body)
 	}
+	// The healthy viewer still receives chat frames.
+	for i := 0; i < 30; i++ {
+		viewer.SetReadDeadline(time.Now().Add(2 * time.Second))
+		_, data, err := viewer.ReadMessage()
+		if err != nil {
+			t.Fatalf("viewer lost the stream: %v", err)
+		}
+		if bytes.Contains(data, []byte("сервер жив")) {
+			return
+		}
+	}
+	t.Fatal("healthy client never received the post-kick message")
 }

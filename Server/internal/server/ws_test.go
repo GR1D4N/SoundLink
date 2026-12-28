@@ -2,8 +2,6 @@ package server
 
 import (
 	"encoding/json"
-	"fmt"
-	"net"
 	"net/http"
 	"reflect"
 	"strings"
@@ -14,6 +12,7 @@ import (
 
 	"soundlink/server/internal/config"
 	"soundlink/server/internal/model"
+	"soundlink/server/internal/room"
 )
 
 func (e *testEnv) dialWS(roomID, token string) (*websocket.Conn, *http.Response, error) {
@@ -177,66 +176,66 @@ func ptr(f float64) *float64 { return &f }
 // A client that stops reading must be disconnected once its send buffer
 // overflows: silently dropping messages would desync it forever. After the
 // reconnect the welcome snapshot must carry the real queue.
+// Overflow contract: a client whose send buffer is full must be disconnected,
+// never silently message-dropped (that would desync it forever). White-box so
+// it does not depend on kernel TCP window tuning (the previous socket-shrinking
+// variant was flaky on hosted runners): a registered client with an undrained
+// buffer is pushed through the production hub.push path; healthy clients must
+// still receive the frame, and after any disconnect+reconnect the welcome
+// carries the authoritative snapshot.
 func TestWebSocketSlowClientIsDisconnected(t *testing.T) {
 	e := newTestEnv(t)
 	id, host, guest, _ := e.createRoom("Slow", true)
-
-	// Seed the room so every queue broadcast is large.
-	seed := make([]model.Track, 0, 40)
-	for i := 0; i < 40; i++ {
-		seed = append(seed, model.Track{
-			Title:     fmt.Sprintf("seed-%03d-%s", i, strings.Repeat("s", 2048)),
-			SourceURL: fmt.Sprintf("%s/seed-%d.mp3", e.upstream.URL, i),
-			IsDirect:  true,
-		})
-	}
-	if resp, _ := e.do("POST", "/api/v1/rooms/"+id+"/tracks/add", host, map[string]any{"tracks": seed}); resp.StatusCode != http.StatusOK {
-		t.Fatalf("seed add: %d", resp.StatusCode)
+	rm, ok := e.mgr.Wake(id)
+	if !ok {
+		t.Fatal("room not awake")
 	}
 
-	conn, _, err := e.dialWS(id, guest)
+	live, _, err := e.dialWS(id, guest)
 	if err != nil {
 		t.Fatal(err)
 	}
-	defer conn.Close()
-	readMsg(t, conn, "welcome", 5*time.Second)
+	defer live.Close()
+	readMsg(t, live, "welcome", 5*time.Second)
 
-	// Shrink the receive window so the server's write pump blocks quickly.
-	if tcp, ok := conn.UnderlyingConn().(*net.TCPConn); ok {
-		_ = tcp.SetReadBuffer(4096)
+	// Synthetic client on a real socket, write pump deliberately not running:
+	// its 2-slot buffer is filled and never drained, mimicking a peer the
+	// kernel can no longer absorb.
+	wired, _, err := e.dialWS(id, guest)
+	if err != nil {
+		t.Fatal(err)
 	}
+	defer wired.Close()
+	stalled := &client{
+		hub:      e.app.hub,
+		conn:     wired,
+		send:     make(chan []byte, 2),
+		quit:     make(chan struct{}),
+		room:     rm,
+		listener: &room.Listener{ID: -1},
+	}
+	stalled.send <- []byte("{}")
+	stalled.send <- []byte("{}")
+	e.app.hub.register(stalled)
 
-	// One large queue broadcast stalls the write pump...
-	burst := make([]model.Track, 0, 100)
-	for i := 0; i < 100; i++ {
-		burst = append(burst, model.Track{
-			Title:     fmt.Sprintf("burst-%03d-%s", i, strings.Repeat("b", 8192)),
-			SourceURL: fmt.Sprintf("%s/burst-%d.mp3", e.upstream.URL, i),
-			IsDirect:  true,
-		})
+	e.app.hub.push(id, map[string]any{"type": "presence", "listeners": 2})
+	if !stalled.closed.Load() {
+		t.Fatal("hub.push did not disconnect the saturated client")
 	}
-	if resp, _ := e.do("POST", "/api/v1/rooms/"+id+"/tracks/add", host, map[string]any{"tracks": burst}); resp.StatusCode != http.StatusOK {
-		t.Fatalf("burst add: %d", resp.StatusCode)
-	}
-	// ...and the following 200 state broadcasts overflow the 128-message buffer.
-	for i := 0; i < 200; i++ {
-		e.do("POST", "/api/v1/rooms/"+id+"/seek", host, map[string]any{"position": float64(i % 30)})
-	}
-
-	// The server must close this socket instead of dropping messages.
-	_ = conn.SetReadDeadline(time.Now().Add(15 * time.Second))
-	var closedErr error
-	for {
-		if _, _, err := conn.ReadMessage(); err != nil {
-			closedErr = err
-			break
-		}
-	}
-	if ne, ok := closedErr.(net.Error); ok && ne.Timeout() {
-		t.Fatal("server never closed the slow client")
+	// The healthy client still receives broadcasts afterwards.
+	e.app.hub.push(id, map[string]any{"type": "presence", "listeners": 1})
+	msg := readMsg(t, live, "presence", 5*time.Second)
+	if msg["listeners"].(float64) != 1 {
+		t.Fatalf("healthy client missed the push: %v", msg)
 	}
 
-	// Reconnect: the welcome snapshot matches the authoritative state.
+	// Reconnect after real mutations: the welcome snapshot matches the
+	// authoritative state (queueRev monotonicity survives collapsing).
+	if resp, _ := e.do("POST", "/api/v1/rooms/"+id+"/tracks/add", host, map[string]any{
+		"tracks": []model.Track{{Title: "After", SourceURL: e.upstream.URL + "/after.mp3", IsDirect: true}},
+	}); resp.StatusCode != http.StatusOK {
+		t.Fatalf("add: %d", resp.StatusCode)
+	}
 	conn2, _, err := e.dialWS(id, host)
 	if err != nil {
 		t.Fatal(err)

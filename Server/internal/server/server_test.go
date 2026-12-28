@@ -24,6 +24,7 @@ import (
 type testEnv struct {
 	t        *testing.T
 	srv      *httptest.Server
+	app      *Server // direct access to hubs for white-box tests
 	mgr      *room.Manager
 	upstream *httptest.Server
 	audio    []byte
@@ -83,14 +84,16 @@ func newTestEnvWithConfig(t *testing.T, tune func(*config.Config)) *testEnv {
 		SaveDebounce: -1,
 	})
 	ex := extract.New("", cfg.MaxPlaylist) // no yt-dlp in tests
-	srv := httptest.NewServer(New(cfg, mgr, ex).Handler())
+	app := New(cfg, mgr, ex)
+	srv := httptest.NewServer(app.Handler())
 	t.Cleanup(func() {
 		srv.Close()
 		up.Close()
+		app.Close() // frees the guard proxy listener when it was started
 		mgr.Stop()
 		os.RemoveAll(dataDir)
 	})
-	return &testEnv{t: t, srv: srv, mgr: mgr, upstream: up, audio: audio}
+	return &testEnv{t: t, srv: srv, app: app, mgr: mgr, upstream: up, audio: audio}
 }
 
 func (e *testEnv) do(method, path, token string, body any) (*http.Response, map[string]any) {
