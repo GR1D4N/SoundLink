@@ -151,6 +151,9 @@ impl App {
         });
     }
 
+    /// Listener leaves the broadcast he was following. The chat/view belong to
+    /// that stream, so the content area falls back to the library
+    /// ("ALL TRACK’S") instead of keeping an orphaned `stream_view` open.
     pub fn leave_stream_active(&mut self) {
         if self.streams.listening_id.is_none() && self.streams.active_id.is_none() {
             return;
@@ -159,6 +162,8 @@ impl App {
         self.streams.active_id = None;
         self.exit_live_mode();
         self.streams.close_chat();
+        self.open_stream(None);
+        self.ui.scroll_content_top = true;
     }
 
     pub fn forget_stream(&mut self, saved: SavedStream) {
@@ -170,6 +175,12 @@ impl App {
             || self.streams.listening_id.as_deref() == Some(saved.id.as_str())
         {
             self.leave_stream_active();
+        }
+        // The row may have been open without being the active listener any more;
+        // deleting it must still drop out of the stream view back to the library.
+        if self.selected_stream.as_deref() == Some(saved.id.as_str()) {
+            self.open_stream(None);
+            self.ui.scroll_content_top = true;
         }
         self.streams.remove_saved(&saved.id);
     }

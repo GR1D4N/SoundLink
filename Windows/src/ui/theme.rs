@@ -160,6 +160,9 @@ pub fn install(ctx: &egui::Context) {
     style.visuals.selection.stroke = no_stroke;
     style.spacing.item_spacing = egui::vec2(8.0, 6.0);
     style.spacing.button_padding = egui::vec2(8.0, 4.0);
+    // Context menus stay content-sized; this caps the popup's sizing-pass
+    // width so nothing inside can stretch a menu to egui's 400 px default.
+    style.spacing.menu_width = 240.0;
     style.spacing.scroll.bar_width = 6.0;
     style.spacing.scroll.floating = true;
     style.text_styles = [

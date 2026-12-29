@@ -1503,10 +1503,16 @@ fn chat_row(app: &mut App, ui: &mut Ui, message: &StreamChatMessage, own: bool, 
 }
 
 fn menu_item(ui: &mut Ui, label: &str, icon: Icon) -> bool {
-    // Full-row clickable item: the previous version painted the row but
-    // allocated no click sense, so nothing inside context menus responded.
-    let (rect, response) =
-        ui.allocate_exact_size(Vec2::new(ui.available_width(), 24.0), Sense::click());
+    // Full-row clickable item sized to its content. Allocating
+    // `ui.available_width()` used to stretch every context menu to the
+    // popup's sizing width (egui defaults it to `spacing.menu_width`), which
+    // made the menus far too wide. The measured galley doubles as the drawn
+    // text, so the width and the label can never drift apart.
+    let galley = ui.fonts(|f| f.layout_no_wrap(label.to_owned(), Theme::font(12.5), Theme::TEXT));
+    let width = (38.0 + galley.size().x)
+        .clamp(180.0, 260.0)
+        .min(ui.available_width());
+    let (rect, response) = ui.allocate_exact_size(Vec2::new(width, 24.0), Sense::click());
     if response.hovered() {
         ui.painter().rect_filled(rect, 5.0, Theme::HOVER);
     }
@@ -1520,11 +1526,9 @@ fn menu_item(ui: &mut Ui, label: &str, icon: Icon) -> bool {
         Theme::TEXT_SECONDARY,
         1.1,
     );
-    ui.painter().text(
-        Pos2::new(rect.left() + 26.0, rect.center().y),
-        egui::Align2::LEFT_CENTER,
-        label,
-        Theme::font(12.5),
+    ui.painter().galley(
+        Pos2::new(rect.left() + 26.0, rect.center().y - galley.size().y * 0.5),
+        galley,
         Theme::TEXT,
     );
     response.clicked()
