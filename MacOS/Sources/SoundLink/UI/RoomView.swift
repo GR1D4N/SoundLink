@@ -47,7 +47,7 @@ struct RoomView: View {
                     .padding(.top, 2)
                     .padding(.bottom, 124)
                 }
-                .scrollIndicators(.automatic)
+                .scrollIndicators(.hidden)
             }
         }
         .onDisappear { rooms.clearSelection() }
@@ -260,8 +260,8 @@ struct RoomAddLinkField: View {
 }
 
 /// Row in the room queue. The number selects the row (Shift — range); clicking
-/// the content plays it on the room transport (if allowed); the trash removes
-/// it from the shared queue. The context menu can copy the link to the library.
+/// the content plays it on the room transport (if allowed). The context menu can
+/// copy the link, add to the library, or remove the track from the queue.
 struct RoomTrackRow: View {
     @Environment(RoomsStore.self) private var rooms
     @Environment(LibraryStore.self) private var store
@@ -273,7 +273,6 @@ struct RoomTrackRow: View {
     let canEdit: Bool
 
     @State private var hovering = false
-    @State private var numberHovering = false
 
     private var isSelected: Bool { rooms.selectedTrackIDs.contains(track.id) }
 
@@ -307,33 +306,17 @@ struct RoomTrackRow: View {
                         .overlay(Capsule().strokeBorder(Color.white.opacity(0.13), lineWidth: 0.6))
                 }
 
-                if let seconds = track.duration {
-                    Text(TimeFormat.clock(seconds))
-                        .font(.system(size: 11.5, weight: .medium))
-                        .monospacedDigit()
-                        .foregroundStyle(Theme.textTertiary)
-                }
+                Text(track.duration.map { TimeFormat.clock($0) } ?? "–:––")
+                    .font(.system(size: 12, weight: .medium))
+                    .monospacedDigit()
+                    .foregroundStyle(Theme.textTertiary)
+                    .frame(width: 44, alignment: .trailing)
             }
             .contentShape(Rectangle())
             .onTapGesture {
                 if rooms.canControl {
                     rooms.playTrack(track.id)
                 }
-            }
-
-            if canEdit {
-                Button {
-                    rooms.removeTrack(track.id)
-                } label: {
-                    Image(systemName: "trash")
-                        .font(.system(size: 11, weight: .semibold))
-                        .foregroundStyle(hovering ? Theme.danger : Theme.textTertiary)
-                        .frame(width: 26, height: 26)
-                        .contentShape(Rectangle())
-                }
-                .buttonStyle(.plain)
-                .help("Убрать из комнаты")
-                .opacity(hovering || isCurrent ? 1 : 0.001)
             }
         }
         .padding(.horizontal, 12)
@@ -377,15 +360,10 @@ struct RoomTrackRow: View {
                 }
             }
             .frame(width: 28, height: 34)
-            .background(
-                RoundedRectangle(cornerRadius: 9, style: .continuous)
-                    .fill(numberHovering && !isSelected ? Color.white.opacity(0.09) : Color.clear)
-            )
             .contentShape(Rectangle())
         }
         .buttonStyle(.plain)
         .focusEffectDisabled()
-        .onHover { numberHovering = $0 }
         .help(isSelected ? "Снять выделение" : "Выделить трек (Shift — выбрать диапазон)")
     }
 

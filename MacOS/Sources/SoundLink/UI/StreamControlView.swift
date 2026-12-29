@@ -42,6 +42,7 @@ struct StreamControlView: View {
                     }
                     .padding(22)
                 }
+                .scrollIndicators(.hidden)
                 .frame(width: 400)
 
                 Divider().overlay(Color.white.opacity(0.08))
@@ -448,7 +449,7 @@ struct StreamControlView: View {
                 .padding(.horizontal, 10)
                 .padding(.top, 2)
             }
-            .scrollIndicators(.automatic)
+            .scrollIndicators(.hidden)
             .onChange(of: streams.chat.count) { _, _ in
                 withAnimation(.easeOut(duration: 0.15)) {
                     proxy.scrollTo("control-chat-bottom", anchor: .bottom)

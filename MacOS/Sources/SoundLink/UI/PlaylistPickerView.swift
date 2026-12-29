@@ -48,6 +48,7 @@ struct PlaylistPickerView: View {
                     }
                     .padding(8)
                 }
+                .scrollIndicators(.hidden)
                 .frame(maxHeight: 252)
                 .padding(.bottom, 6)
             }

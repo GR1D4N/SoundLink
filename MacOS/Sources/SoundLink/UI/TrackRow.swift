@@ -12,9 +12,7 @@ struct TrackRow: View {
     let isPlaying: Bool
 
     @State private var hovering = false
-    @State private var numberHovering = false
 
-    private var inPlaylist: Bool { store.selectedPlaylistID != nil }
     private var isSelected: Bool { store.selectedTrackIDs.contains(track.id) }
 
     /// When this row belongs to the current selection, bulk actions apply to all selected tracks
@@ -63,21 +61,6 @@ struct TrackRow: View {
             .onTapGesture {
                 player.play(track: track, queue: tracks)
             }
-
-            Button {
-                removeQuickly()
-            } label: {
-                Image(systemName: inPlaylist ? "minus" : "trash")
-                    .font(.system(size: 11, weight: .semibold))
-                    .foregroundStyle(Theme.textSecondary)
-                    .frame(width: 26, height: 26)
-                    .background(Circle().fill(Color.white.opacity(0.08)))
-                    .overlay(Circle().strokeBorder(Color.white.opacity(0.12), lineWidth: 0.6))
-            }
-            .buttonStyle(.plain)
-            .focusEffectDisabled()
-            .help(inPlaylist ? "Убрать из плейлиста" : "Удалить из библиотеки")
-            .opacity(hovering ? 1 : 0)
         }
         .padding(.horizontal, 12)
         .frame(height: 56)
@@ -127,15 +110,10 @@ struct TrackRow: View {
                 }
             }
             .frame(width: 28, height: 34)
-            .background(
-                RoundedRectangle(cornerRadius: 9, style: .continuous)
-                    .fill(numberHovering && !isSelected ? Color.white.opacity(0.09) : Color.clear)
-            )
             .contentShape(Rectangle())
         }
         .buttonStyle(.plain)
         .focusEffectDisabled()
-        .onHover { numberHovering = $0 }
         .help(isSelected ? "Снять выделение" : "Выделить трек (Shift — выбрать диапазон)")
     }
 
@@ -151,14 +129,6 @@ struct TrackRow: View {
         if hovering { return Color.white.opacity(0.075) }
         if isCurrent { return Theme.accent.opacity(0.09) }
         return .clear
-    }
-
-    private func removeQuickly() {
-        if let playlistID = store.selectedPlaylistID {
-            store.removeTrack(track.id, fromPlaylist: playlistID)
-        } else {
-            deleteFromLibrary()
-        }
     }
 
     private func deleteFromLibrary() {

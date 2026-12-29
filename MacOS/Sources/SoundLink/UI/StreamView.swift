@@ -240,7 +240,7 @@ struct StreamView: View {
                 .padding(.horizontal, 14)
                 .padding(.top, 2)
             }
-            .scrollIndicators(.automatic)
+            .scrollIndicators(.hidden)
             .onChange(of: streams.chat.count) { _, _ in
                 withAnimation(.easeOut(duration: 0.15)) {
                     proxy.scrollTo("chat-bottom", anchor: .bottom)

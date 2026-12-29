@@ -85,7 +85,7 @@ struct PlayerBar: View {
                             // no capsule background.
                             Text(label)
                                 .font(.system(size: 12))
-                                .foregroundStyle(Theme.textSecondary)
+                                .foregroundStyle(Theme.accent)
                                 .lineLimit(1)
                                 .fixedSize()
                         }

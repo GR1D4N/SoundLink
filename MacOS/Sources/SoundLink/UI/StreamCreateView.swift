@@ -80,6 +80,7 @@ struct StreamCreateView: View {
                 }
                 .padding(26)
             }
+            .scrollIndicators(.hidden)
             Divider().overlay(Color.white.opacity(0.08))
             footer
         }

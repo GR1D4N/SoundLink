@@ -41,6 +41,10 @@ struct RootView: View {
 
                     PlayerBar()
                         .glassRounded(cornerRadius: 28)
+                        // The glass surface itself is not hit-testable, so rows scrolling
+                        // behind the bar would react to hover and clicks "through" it.
+                        // Claim the whole bar area (and every button inside it) instead.
+                        .contentShape(Rectangle())
                         .padding(.horizontal, 12)
                         .padding(.bottom, PlayerBarLayout.bottomMargin)
                 }

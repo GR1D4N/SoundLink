@@ -62,7 +62,7 @@ struct ContentView: View {
                             // Leave room above the floating player bar when scrolled to the end.
                             .padding(.bottom, 124)
                         }
-                        .scrollIndicators(.automatic)
+                        .scrollIndicators(.hidden)
                         .onAppear { proxy.scrollTo("list-top", anchor: .top) }
                         .onChange(of: store.selectedPlaylistID) { _, _ in
                             proxy.scrollTo("list-top", anchor: .top)

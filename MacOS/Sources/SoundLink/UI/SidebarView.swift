@@ -367,6 +367,7 @@ struct SidebarView: View {
                 .padding(.bottom, 20)
                 .frame(minHeight: geo.size.height, alignment: .top)
             }
+            .scrollIndicators(.hidden)
         }
         .sheet(isPresented: $showNewPlaylist) {
             PlaylistCreateView()
