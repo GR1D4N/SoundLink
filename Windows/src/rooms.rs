@@ -86,6 +86,14 @@ impl RoomOutbox {
 /// not teleport because of it (the next state message reconciles the position).
 pub const MAX_ANCHOR_LAG_SECS: f64 = 30.0;
 
+/// Sub-threshold drift that must still converge: the mismatch left by a room
+/// rejoin is around a second — below the 2.5 s corrective-seek threshold, so
+/// without a dedicated rule it would stick for the rest of the track.
+pub const SOFT_DRIFT_SECS: f64 = 0.5;
+/// How many consecutive one-second reconcile ticks the soft drift must persist
+/// (with the player actually advancing) before an exact seek is forced.
+pub const DRIFT_STRIKE_LIMIT: u32 = 5;
+
 pub struct RoomsState {
     pub saved: Vec<SavedRoom>,
     pub active_id: Option<String>,
@@ -131,6 +139,20 @@ pub struct RoomsState {
     /// Server wall clock (`Utc::now` + `clock_offset`) at `anchor_local`. Kept for
     /// diagnostics and clock reconciliation only.
     pub anchor_server_ms: i64,
+    /// Set on `welcome` while the room plays: the first pong on this socket must
+    /// re-anchor the playhead, because until then `clock_offset` is not yet
+    /// established for the (re)connection and the initial anchor is skewed by the
+    /// raw wall-clock difference to the server.
+    pub resync_after_pong: bool,
+    /// One-shot exact alignment at the first audible tick after a room (re)join
+    /// or a track reload: the join-time seek cannot account for the ticket fetch
+    /// and the stream priming that happen after it.
+    pub snap_after_start: bool,
+    /// Consecutive reconcile ticks with drift in (`SOFT_DRIFT_SECS`, 2.5 s] while
+    /// audio was actually advancing (not buffering).
+    pub drift_strikes: u32,
+    /// Player position at the previous reconcile tick, for the advancing check.
+    pub last_reconcile_pos: Option<f64>,
     queue_cache_dirty: bool,
     queue_cache: Vec<Track>,
 }
@@ -175,6 +197,10 @@ impl RoomsState {
             anchor_local: None,
             anchor_position: 0.0,
             anchor_server_ms: 0,
+            resync_after_pong: false,
+            snap_after_start: false,
+            drift_strikes: 0,
+            last_reconcile_pos: None,
             queue_cache_dirty: true,
             queue_cache: Vec::new(),
         };
@@ -328,24 +354,12 @@ impl RoomsState {
 
     /// Re-bases the monotonic anchor onto freshly accepted playback state.
     ///
-    /// `playback.position` is only valid at `playback.updated_at_ms` (server wall
-    /// clock). The transit lag between that stamp and the moment we read the
-    /// message is folded into the anchor once here; everything after this point
-    /// advances by `Instant` alone. `clock_offset` keeps serving pong diagnostics.
+    /// `playback.position` is only valid at `playback.updated_at_ms`. The transit
+    /// lag between that stamp and the moment we read the message is folded into
+    /// the anchor once here; everything after this point advances by `Instant`
+    /// alone. `clock_offset` keeps serving pong diagnostics.
     pub fn note_playback_anchor(&mut self, playback: &RoomPlayback) {
-        if playback.status != "playing" {
-            self.anchor_local = None;
-            self.anchor_position = playback.position;
-            self.anchor_server_ms = playback.updated_at_ms;
-            return;
-        }
-        let offset_ms = (self.clock_offset * 1000.0).round() as i64;
-        let server_now = chrono::Utc::now().timestamp_millis() + offset_ms;
-        let lag =
-            ((server_now - playback.updated_at_ms) as f64 / 1000.0).clamp(0.0, MAX_ANCHOR_LAG_SECS);
-        self.anchor_position = playback.position + lag;
-        self.anchor_server_ms = server_now;
-        self.anchor_local = Some(Instant::now());
+        self.anchor_playback(playback, true);
     }
 
     /// Re-anchors the playhead on the playback already stored in the snapshot —
@@ -356,8 +370,31 @@ impl RoomsState {
             .as_ref()
             .map(|snapshot| snapshot.playback.clone())
         {
-            self.note_playback_anchor(&playback);
+            // Optimistic writes stamp `updated_at_ms` from the *local* wall clock,
+            // so the lag must not be corrected by `clock_offset`: that would fold
+            // the raw skew-to-server into the playhead.
+            self.anchor_playback(&playback, false);
         }
+    }
+
+    fn anchor_playback(&mut self, playback: &RoomPlayback, server_stamped: bool) {
+        if playback.status != "playing" {
+            self.anchor_local = None;
+            self.anchor_position = playback.position;
+            self.anchor_server_ms = playback.updated_at_ms;
+            return;
+        }
+        let offset_ms = if server_stamped {
+            (self.clock_offset * 1000.0).round() as i64
+        } else {
+            0
+        };
+        let server_now = chrono::Utc::now().timestamp_millis() + offset_ms;
+        let lag =
+            ((server_now - playback.updated_at_ms) as f64 / 1000.0).clamp(0.0, MAX_ANCHOR_LAG_SECS);
+        self.anchor_position = playback.position + lag;
+        self.anchor_server_ms = server_now;
+        self.anchor_local = Some(Instant::now());
     }
 
     // Selection -------------------------------------------------------------
@@ -429,6 +466,10 @@ impl RoomsState {
         self.anchor_local = None;
         self.anchor_position = 0.0;
         self.anchor_server_ms = 0;
+        self.resync_after_pong = false;
+        self.snap_after_start = false;
+        self.drift_strikes = 0;
+        self.last_reconcile_pos = None;
         self.clear_selection();
         self.reset_retry();
         self.connection = Connection::Offline;
@@ -449,6 +490,10 @@ impl RoomsState {
         self.anchor_local = None;
         self.anchor_position = 0.0;
         self.anchor_server_ms = 0;
+        self.resync_after_pong = false;
+        self.snap_after_start = false;
+        self.drift_strikes = 0;
+        self.last_reconcile_pos = None;
         self.ws_tx = None;
         self.ws_generation = self.ws_generation.wrapping_add(1);
         self.reset_retry();
@@ -1124,6 +1169,49 @@ mod tests {
         assert_eq!(rooms.listeners, 0);
         assert!(rooms.snapshot.is_none());
         assert_ne!(rooms.ws_generation, generation_before);
+    }
+
+    #[test]
+    fn anchors_fold_clock_offset_only_for_server_stamps() {
+        let mut rooms = RoomsState::default();
+        rooms.clock_offset = 1.5; // local wall clock runs 1.5 s behind the server
+        let stamp = chrono::Utc::now().timestamp_millis();
+
+        // Optimistic local write: `updatedAt` is a *local* timestamp of "now";
+        // folding the clock offset into its lag would teleport the playhead by
+        // the raw skew (the rejoin drift this avoids).
+        let optimistic = RoomPlayback {
+            track_id: None,
+            status: "playing".into(),
+            position: 10.0,
+            updated_at_ms: stamp,
+            repeat_one: false,
+            shuffle_order: Vec::new(),
+        };
+        rooms.snapshot = Some(snapshot_with(Vec::new(), optimistic));
+        rooms.note_current_playback_anchor();
+        let live = rooms.live_position();
+        assert!(
+            (live - 10.0).abs() < 0.5,
+            "local stamp must not inherit skew: {live}"
+        );
+
+        // Server-stamped snapshot: the server took it one second ago by its own
+        // clock, so the live position must already include that second.
+        let server = RoomPlayback {
+            track_id: None,
+            status: "playing".into(),
+            position: 10.0,
+            updated_at_ms: stamp + 1500 - 1000,
+            repeat_one: false,
+            shuffle_order: Vec::new(),
+        };
+        rooms.note_playback_anchor(&server);
+        let live = rooms.live_position();
+        assert!(
+            (live - 11.0).abs() < 0.5,
+            "server stamp must land at position + elapsed: {live}"
+        );
     }
 
     #[test]

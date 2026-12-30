@@ -358,9 +358,47 @@ impl App {
             return;
         }
         let server_position = self.rooms.live_position();
-        if (server_position - self.player_snapshot.position).abs() > 2.5 {
-            self.sync_position(server_position);
+        let drift = server_position - self.player_snapshot.position;
+
+        // One-shot exact alignment at the first audible tick after (re)joining or
+        // reloading: the initial seek could not account for the ticket fetch and
+        // the stream priming, so the joiner starts a fraction of a second behind
+        // everyone else. Fix it outright instead of waiting out the hard
+        // threshold, which a sub-second mismatch never crosses.
+        if self.rooms.snap_after_start && !self.playback.loading {
+            self.rooms.snap_after_start = false;
+            self.rooms.drift_strikes = 0;
+            self.rooms.last_reconcile_pos = Some(self.player_snapshot.position);
+            if drift.abs() > 0.2 {
+                self.sync_position(server_position);
+            }
+            return;
         }
+
+        if drift.abs() > 2.5 {
+            self.sync_position(server_position);
+            self.rooms.drift_strikes = 0;
+        } else if drift.abs() > rooms::SOFT_DRIFT_SECS {
+            // Persistent sub-threshold drift must not stick either: count ticks
+            // while audio is actually advancing (a frozen position is buffering,
+            // and chasing it would re-seek the starved stream).
+            let advancing = self
+                .rooms
+                .last_reconcile_pos
+                .map_or(true, |p| self.player_snapshot.position > p + 0.5);
+            self.rooms.drift_strikes = if advancing {
+                self.rooms.drift_strikes + 1
+            } else {
+                0
+            };
+            if self.rooms.drift_strikes >= rooms::DRIFT_STRIKE_LIMIT {
+                self.rooms.drift_strikes = 0;
+                self.sync_position(server_position);
+            }
+        } else {
+            self.rooms.drift_strikes = 0;
+        }
+        self.rooms.last_reconcile_pos = Some(self.player_snapshot.position);
     }
 
     fn room_send_raw(&mut self, value: Value) {
@@ -406,6 +444,24 @@ impl App {
                     self.rooms.listeners = listeners as usize;
                 }
                 self.room_prune_selection();
+                // The anchor built above used a clock offset that is not yet
+                // established for this (re)connection. Ping right away instead of
+                // waiting for the 15 s cycle: the first pong re-anchors the
+                // playhead with the real offset, and on an idle room — which
+                // sends no further `state` — this is the only thing that
+                // corrects the skew introduced at join.
+                if self
+                    .rooms
+                    .snapshot
+                    .as_ref()
+                    .map(|s| s.playback.status == "playing")
+                    .unwrap_or(false)
+                {
+                    self.rooms.resync_after_pong = true;
+                    self.rooms.snap_after_start = true;
+                    self.rooms.drift_strikes = 0;
+                    self.rooms.last_ping = Instant::now() - Duration::from_secs(15);
+                }
             }
             "state" => {
                 let rev = value.get("queueRev").and_then(|v| v.as_i64());
@@ -509,6 +565,37 @@ impl App {
                         } else {
                             self.rooms.clock_offset * 0.7 + offset * 0.3
                         };
+                        if self.rooms.resync_after_pong {
+                            // First trustworthy pong on this socket: re-anchor the
+                            // playhead (the welcome anchor folded in the raw
+                            // wall-clock skew) and align the player right away if
+                            // audio is already audible — otherwise the
+                            // snap_after_start tick will do it at first sound.
+                            self.rooms.resync_after_pong = false;
+                            let playing = self
+                                .rooms
+                                .snapshot
+                                .as_ref()
+                                .map(|s| s.playback.status == "playing")
+                                .unwrap_or(false);
+                            if playing {
+                                if let Some(playback) =
+                                    self.rooms.snapshot.as_ref().map(|s| s.playback.clone())
+                                {
+                                    self.rooms.note_playback_anchor(&playback);
+                                }
+                                if self.playback.mode == PlaybackMode::Room
+                                    && self.playback.playing
+                                    && !self.playback.loading
+                                {
+                                    self.rooms.snap_after_start = false;
+                                    let live = self.rooms.live_position();
+                                    if (live - self.player_snapshot.position).abs() > 0.2 {
+                                        self.sync_position(live);
+                                    }
+                                }
+                            }
+                        }
                     }
                 }
             }
@@ -1144,13 +1231,17 @@ impl App {
             if self.playback.current.as_ref().map(|t| t.id) != Some(target.id) {
                 self.enter_room_mode();
                 let queue = self.rooms.queue_tracks();
-                self.play_room_track(
-                    target,
-                    queue,
-                    playback.position,
-                    playback.status == "playing",
-                    false,
-                );
+                // Start at the live position (the anchor folds in the transit since
+                // the server stamped the snapshot), not the raw message position:
+                // the room has advanced while the message travelled.
+                let position = self.rooms.live_position();
+                self.play_room_track(target, queue, position, playback.status == "playing", false);
+                if playback.status == "playing" {
+                    // The initial seek predates the ticket fetch and the priming;
+                    // snap exactly once when the audio actually starts.
+                    self.rooms.snap_after_start = true;
+                    self.rooms.drift_strikes = 0;
+                }
                 return;
             }
         } else {

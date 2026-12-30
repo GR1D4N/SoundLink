@@ -104,6 +104,22 @@ final class RoomsStore {
     /// tick after the stall clears performs exactly one resync to the live
     /// server position.
     @ObservationIgnored private var resyncAfterStall = false
+    /// Set when `welcome` lands on a playing room: the first pong on this socket
+    /// must realign the playhead — until then `clockOffset` is not yet
+    /// established for the new (re)connection, and the position derived from the
+    /// welcome snapshot carries the raw machine-to-server clock skew. On an idle
+    /// room no further `state` arrives, so without this the skew sticks until the
+    /// next transport mutation — exactly the ~1 s mismatch seen after rejoining.
+    @ObservationIgnored private var resyncAfterPong = false
+    /// One-shot exact alignment at the first tick where audio actually plays:
+    /// the join-time seek cannot account for the ticket fetch and stream priming
+    /// that follow it, and the resulting lag sits below the corrective-seek
+    /// threshold and never heals on its own.
+    @ObservationIgnored private var snapAfterStart = false
+    /// Consecutive reconcile ticks with drift in (0.5, 2.5] s while audio is
+    /// advancing — persistent small drift must still converge.
+    @ObservationIgnored private var driftStrikes = 0
+    @ObservationIgnored private var lastReconcilePos: Double?
 
     private let roomsURL: URL
     private let saveQueue = DispatchQueue(label: "soundlink.rooms.persist")
@@ -266,6 +282,10 @@ final class RoomsStore {
         clearSelection()
         resetConnectionRetry()
         resyncAfterStall = false
+        resyncAfterPong = false
+        snapAfterStart = false
+        driftStrikes = 0
+        lastReconcilePos = nil
         connectSocket()
         startBackgroundTimers()
     }
@@ -292,6 +312,10 @@ final class RoomsStore {
         connectAttempt = nil
         resetConnectionRetry()
         resyncAfterStall = false
+        resyncAfterPong = false
+        snapAfterStart = false
+        driftStrikes = 0
+        lastReconcilePos = nil
         pingTask?.cancel()
         reconcileTask?.cancel()
         playerRef?.exitRoomMode()
@@ -509,6 +533,14 @@ final class RoomsStore {
         if let anchor = selectionAnchorID, !visible.contains(anchor) { selectionAnchorID = nil }
     }
 
+    /// Server wall clock now (`local + offset`), in milliseconds. Optimistic
+    /// writes must stamp `updatedAtMs` with it: `livePosition` compares the stamp
+    /// against the server clock, so a local stamp would fold the raw machine skew
+    /// into the playhead.
+    private func serverNowMs() -> Int64 {
+        Int64((Date().timeIntervalSince1970 + clockOffset) * 1000)
+    }
+
     func playTrack(_ id: UUID) {
         guard canControl else {
             lastError = RoomError.forbidden.errorDescription
@@ -524,7 +556,7 @@ final class RoomsStore {
         guard var snap = snapshot, let track = snap.tracks.first(where: { $0.id == id }) else { return }
         snap.playback = RoomPlayback(
             trackID: sid, status: "playing", position: 0,
-            updatedAtMs: Int64(Date().timeIntervalSince1970 * 1000),
+            updatedAtMs: serverNowMs(),
             repeatOne: snap.playback.repeatOne
         )
         snapshot = snap
@@ -541,8 +573,20 @@ final class RoomsStore {
         let playing = snapshot?.playback.status == "playing"
         send(playing ? "pause" : "resume", args: [:])
         if let player = playerRef, player.currentTrack != nil {
-            if playing { player.pauseFromRoom(); snapshot?.playback.status = "paused" }
-            else { player.resumeFromRoom(); snapshot?.playback.status = "playing" }
+            // Freeze the extrapolated position first (Windows does the same):
+            // flipping the status alone would leave `position@updatedAt` from the
+            // last real mutation, and the live clock would teleport on resume.
+            let frozen = livePosition
+            if playing {
+                player.pauseFromRoom()
+                snapshot?.playback.position = frozen
+                snapshot?.playback.status = "paused"
+            } else {
+                player.resumeFromRoom()
+                snapshot?.playback.position = frozen
+                snapshot?.playback.updatedAtMs = serverNowMs()
+                snapshot?.playback.status = "playing"
+            }
         }
     }
 
@@ -550,7 +594,7 @@ final class RoomsStore {
         guard canControl else { return }
         send("seek", args: ["position": seconds])
         snapshot?.playback.position = seconds
-        snapshot?.playback.updatedAtMs = Int64(Date().timeIntervalSince1970 * 1000)
+        snapshot?.playback.updatedAtMs = serverNowMs()
         playerRef?.syncPosition(seconds)
     }
 
@@ -578,7 +622,7 @@ final class RoomsStore {
 
         snap.playback = RoomPlayback(
             trackID: pick, status: "playing", position: 0,
-            updatedAtMs: Int64(Date().timeIntervalSince1970 * 1000),
+            updatedAtMs: serverNowMs(),
             repeatOne: snap.playback.repeatOne,
             shuffleOrder: order
         )
@@ -613,7 +657,7 @@ final class RoomsStore {
                 var restored = previousPlayback
                 if restored.status == "playing" {
                     restored.position = previousLivePosition
-                    restored.updatedAtMs = Int64(Date().timeIntervalSince1970 * 1000)
+                    restored.updatedAtMs = serverNowMs()
                 }
                 self.snapshot?.playback = restored
                 self.applyPlayback(restored, force: true)
@@ -1017,11 +1061,48 @@ final class RoomsStore {
             if player.isPlaying { player.syncPosition(serverPos) }
             return
         }
+        // One-shot exact alignment after a join/reload, at the first tick where
+        // audio actually runs — during loading the pending seek owns the position.
+        if snapAfterStart {
+            if player.isPlaying, !player.isLoading { realignAfterJoin() }
+            return
+        }
         // Only while audio is actually playing locally: during loading, after a
         // failed load, or while paused, syncing the playhead would run the
         // progress timer forward with no sound behind it.
         guard player.isPlaying, !player.isLoading else { return }
-        if abs(serverPos - player.currentTime) > 2.5 {
+        let drift = abs(serverPos - player.currentTime)
+        if drift > 2.5 {
+            player.syncPosition(serverPos)
+            driftStrikes = 0
+        } else if drift > 0.5 {
+            // Persistent sub-threshold drift (a rejoin leaves ~1 s) must converge
+            // too; a position frozen between ticks is buffering, not real drift,
+            // and seeks there would starve the stream again, so it resets the count.
+            let advancing = lastReconcilePos.map { player.currentTime > $0 + 0.5 } ?? true
+            driftStrikes = advancing ? driftStrikes + 1 : 0
+            if driftStrikes >= 5 {
+                driftStrikes = 0
+                player.syncPosition(serverPos)
+            }
+        } else {
+            driftStrikes = 0
+        }
+        lastReconcilePos = player.currentTime
+    }
+
+    /// One-shot exact alignment to the server playhead after joining or reloading
+    /// a playing room: the threshold-based correction never fires for the
+    /// sub-second mismatch a rejoin leaves behind, and it would stick until the
+    /// next transport mutation.
+    private func realignAfterJoin() {
+        guard let player = playerRef, player.isRoomMode,
+              snapshot?.playback.status == "playing",
+              player.isPlaying, !player.isLoading, !player.isStalling else { return }
+        snapAfterStart = false
+        driftStrikes = 0
+        let serverPos = livePosition
+        if abs(serverPos - player.currentTime) > 0.2 {
             player.syncPosition(serverPos)
         }
     }
@@ -1035,6 +1116,19 @@ final class RoomsStore {
                 invalidateQueueCache()
                 if let rev = message.queueRev { lastQueueRev = rev }
                 applyPlayback(room.playback, force: true)
+                // The position above used a clock offset this fresh socket has
+                // not established yet. Ping immediately (instead of waiting for
+                // the 15 s cycle): the first pong realigns the playhead with the
+                // real offset — on an idle room this is the only correction.
+                if room.playback.status == "playing" {
+                    resyncAfterPong = true
+                    snapAfterStart = true
+                    driftStrikes = 0
+                    lastReconcilePos = nil
+                    let t = Int64(Date().timeIntervalSince1970 * 1000)
+                    pendingPongs[t] = Date()
+                    socket?.send(["type": "ping", "clientTime": t])
+                }
             }
             if let n = message.listeners { listeners = n }
             pruneSelection()
@@ -1077,6 +1171,14 @@ final class RoomsStore {
                 // pong landed; midpoint-corrected estimate of the one-way delay.
                 let offset = st / 1000 - (nowLocal - rtt / 2)
                 clockOffset = clockOffset == 0 ? offset : clockOffset * 0.7 + offset * 0.3
+                if resyncAfterPong {
+                    // First trustworthy pong on this socket: livePosition is now
+                    // computed with the real offset. Realign the player outright —
+                    // the mismatch introduced at join sits below the corrective-seek
+                    // threshold and would otherwise stick for the rest of the track.
+                    resyncAfterPong = false
+                    realignAfterJoin()
+                }
             }
         case .ack:
             break
@@ -1120,7 +1222,16 @@ final class RoomsStore {
             // The new item starts from a clean buffering slate.
             resyncAfterStall = false
             player.enterRoomMode()
-            player.playRoomTrack(target, queue: queueTracks, position: pb.position, autoPlay: pb.status == "playing")
+            // Aim at the live position (message position + transit), not the raw
+            // snapshot: the room advanced while the message was in flight.
+            let start = pb.status == "playing" ? livePosition : pb.position
+            player.playRoomTrack(target, queue: queueTracks, position: start, autoPlay: pb.status == "playing")
+            if pb.status == "playing" {
+                // The seek above predates the ticket fetch and the first buffering;
+                // snap exactly once when the audio actually starts.
+                snapAfterStart = true
+                driftStrikes = 0
+            }
             return
         }
         if target == nil {
