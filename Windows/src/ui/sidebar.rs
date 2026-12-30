@@ -4,7 +4,7 @@ use egui::{Align, Color32, Layout, Pos2, Rect, RichText, Sense, Stroke, Ui, UiBu
 
 use super::icons::{self, Icon};
 use super::theme::Theme;
-use super::widgets::{self, white_alpha};
+use super::widgets;
 use crate::app::{App, DragPayload, Sheet};
 use crate::model::{Playlist, SavedRoom, SavedStream};
 use crate::rooms::Connection;
@@ -175,7 +175,7 @@ fn playlist_row(app: &mut App, ui: &mut Ui, playlist: &Playlist) {
     } else if bulk {
         Theme::SIDEBAR_SELECT
     } else if response.hovered() {
-        Theme::FIELD
+        Color32::from_rgb(0x32, 0x32, 0x32)
     } else {
         Color32::TRANSPARENT
     };
@@ -272,6 +272,10 @@ fn playlist_row(app: &mut App, ui: &mut Ui, playlist: &Playlist) {
             app.delete_playlist(id);
             ui.close_menu();
         }
+        if menu_item(ui, "Удалить из библиотеки", Icon::CloseCircle) {
+            app.delete_playlist_from_library(id);
+            ui.close_menu();
+        }
     });
 }
 
@@ -310,7 +314,8 @@ fn room_row(app: &mut App, ui: &mut Ui, room: &SavedRoom) {
     if selected {
         ui.painter().rect_filled(rect, 11.0, Theme::SIDEBAR_SELECT);
     } else if response.hovered() {
-        ui.painter().rect_filled(rect, 11.0, white_alpha(19));
+        ui.painter()
+            .rect_filled(rect, 11.0, Color32::from_rgb(0x32, 0x32, 0x32));
     }
     let icon = if room.host_token.is_some() {
         Icon::PersonWave
@@ -457,7 +462,8 @@ fn stream_row(app: &mut App, ui: &mut Ui, stream: &SavedStream) {
     if selected {
         ui.painter().rect_filled(rect, 11.0, Theme::SIDEBAR_SELECT);
     } else if response.hovered() {
-        ui.painter().rect_filled(rect, 11.0, white_alpha(19));
+        ui.painter()
+            .rect_filled(rect, 11.0, Color32::from_rgb(0x32, 0x32, 0x32));
     }
     let icon = if stream.is_host() {
         Icon::Radio
@@ -562,7 +568,9 @@ fn sidebar_item(
         ui.painter()
             .rect_stroke(rect, 11.0, Stroke::new(1.0_f32, Theme::SELECT_BORDER));
     } else if response.hovered() {
-        ui.painter().rect_filled(rect, 11.0, white_alpha(19));
+        // Same hover plate as playlist / room / stream rows.
+        ui.painter()
+            .rect_filled(rect, 11.0, Color32::from_rgb(0x32, 0x32, 0x32));
     }
     icons::paint(
         ui.painter(),

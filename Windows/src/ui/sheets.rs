@@ -24,7 +24,6 @@ pub fn draw(app: &mut App, ctx: &egui::Context) {
         close_sheet(app);
         return;
     }
-    backdrop(ctx);
     match app.ui.sheet.clone() {
         Sheet::None => {}
         Sheet::PlaylistPicker => picker(app, ctx),
@@ -34,19 +33,9 @@ pub fn draw(app: &mut App, ctx: &egui::Context) {
         Sheet::StreamCreate => stream_create(app, ctx),
         Sheet::StreamControl(id) => stream_control(app, ctx, &id),
         Sheet::RenamePlaylist(id) => rename_playlist(app, ctx, id),
+        Sheet::ConfirmClearQueue => confirm_clear_queue(app, ctx),
+        Sheet::RoomPlaylistPicker => room_playlist_picker(app, ctx),
     }
-}
-
-fn backdrop(ctx: &egui::Context) {
-    let screen = ctx.screen_rect();
-    egui::Area::new(Id::new("sheet-backdrop"))
-        .order(Order::Foreground)
-        .fixed_pos(screen.min)
-        .show(ctx, |ui| {
-            ui.painter()
-                .rect_filled(screen, 0.0, Color32::from_black_alpha(150));
-            ui.allocate_rect(screen, Sense::click());
-        });
 }
 
 /// Largest sheet size that still fits the current window with a 16 px margin
@@ -57,16 +46,29 @@ fn sheet_size(ctx: &egui::Context, size: Vec2) -> Vec2 {
     size.min(ctx.screen_rect().size() - Vec2::new(32.0, 32.0))
 }
 
+/// Modal sheet: the dimming backdrop and the dialog share a single
+/// foreground layer. They used to be two separate areas — egui raises any
+/// `Order::Foreground` area whose rect receives a press, so a click outside
+/// the dialog could lift the backdrop *above* the sheet and leave the window
+/// dimmed and unresponsive (Esc still worked because it is handled on the
+/// context). One area makes that ordering impossible.
 fn modal(ctx: &egui::Context, id: &str, size: Vec2, add: impl FnOnce(&mut Ui)) {
     let size = sheet_size(ctx, size);
+    let screen = ctx.screen_rect();
     egui::Area::new(Id::new(id))
         .order(Order::Foreground)
-        .anchor(Align2::CENTER_CENTER, Vec2::ZERO)
+        .fixed_pos(screen.min)
         .show(ctx, |ui| {
-            Frame::none().fill(Color32::BLACK).show(ui, |ui| {
-                ui.set_width(size.x);
-                ui.set_min_height(size.y);
-                add(ui);
+            ui.allocate_rect(screen, Sense::click());
+            ui.painter()
+                .rect_filled(screen, 0.0, Color32::from_black_alpha(150));
+            let rect = Rect::from_center_size(screen.center(), size);
+            ui.allocate_new_ui(UiBuilder::new().max_rect(rect), |ui| {
+                Frame::none().fill(Color32::BLACK).show(ui, |ui| {
+                    ui.set_width(size.x);
+                    ui.set_min_height(size.y);
+                    add(ui);
+                });
             });
         });
 }
@@ -85,10 +87,13 @@ fn close_sheet(app: &mut App) {
         Sheet::PlaylistCreate => {
             app.ui.playlist_create = PlaylistCreateState::default();
         }
-        Sheet::RoomCreate => {}
+        Sheet::RoomCreate | Sheet::ConfirmClearQueue => {}
         Sheet::StreamCreate | Sheet::StreamControl(_) => {}
         Sheet::RenamePlaylist(_) => {
             app.ui.rename = None;
+        }
+        Sheet::RoomPlaylistPicker => {
+            app.ui.room_picker = None;
         }
         Sheet::None => {}
     }
@@ -784,8 +789,14 @@ fn room_create(app: &mut App, ctx: &egui::Context) {
                             ui.set_width(content_width(560.0));
                             widgets::field_label(ui, "Локальные плейлисты", None);
                             ui.add_space(LABEL_GAP);
-                            widgets::inset_block(ui, 10.0, |ui| {
-                                ui.spacing_mut().item_spacing.y = 6.0;
+                            // No plate fill: rows sit on the sheet's black so
+                            // the #131313 hover highlight stays visible.
+                            Frame::none()
+                                .rounding(11.0)
+                                .inner_margin(Margin::same(10.0))
+                                .show(ui, |ui| {
+                                    ui.set_width(ui.available_width());
+                                    ui.spacing_mut().item_spacing.y = 6.0;
                                 for playlist in &playlists {
                                     let selected = form.selected_playlists.contains(&playlist.id);
                                     let (rect, response) = ui.allocate_exact_size(
@@ -795,7 +806,7 @@ fn room_create(app: &mut App, ctx: &egui::Context) {
                                     if selected {
                                         ui.painter().rect_filled(rect, 11.0, Theme::SELECT_FILL);
                                     } else if response.hovered() {
-                                        ui.painter().rect_filled(rect, 11.0, white_alpha(14));
+                                        ui.painter().rect_filled(rect, 11.0, Theme::FIELD);
                                     }
                                     icons::paint(
                                         ui.painter(),
@@ -858,19 +869,18 @@ fn room_create(app: &mut App, ctx: &egui::Context) {
                         ui.set_width(content_width(560.0));
                         widgets::field_label(ui, "Настройки доступа", None);
                         ui.add_space(LABEL_GAP);
-                        widgets::inset_block(ui, 10.0, |ui| {
-                            ui.set_height(46.0);
-                            ui.horizontal(|ui| {
-                                ui.label(
-                                    RichText::new("Общий доступ")
-                                        .font(Theme::bold(13.5))
-                                        .color(Theme::TEXT),
-                                );
-                                ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                                    if widgets::switch(ui, form.collaborative).clicked() {
-                                        form.collaborative = !form.collaborative;
-                                    }
-                                });
+                        // No inset plate: the toggle row sits directly on the
+                        // sheet background.
+                        ui.horizontal(|ui| {
+                            ui.label(
+                                RichText::new("Общий доступ")
+                                    .font(Theme::bold(13.5))
+                                    .color(Theme::TEXT),
+                            );
+                            ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                                if widgets::switch(ui, form.collaborative).clicked() {
+                                    form.collaborative = !form.collaborative;
+                                }
                             });
                         });
                     });
@@ -959,6 +969,232 @@ fn room_create(app: &mut App, ctx: &egui::Context) {
         if listen {
             app.ui.room_form = RoomCreateState::default();
         }
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Room queue: pick local playlists to push into the active room
+// ---------------------------------------------------------------------------
+
+fn room_playlist_picker(app: &mut App, ctx: &egui::Context) {
+    let Some(mut selected) = app.ui.room_picker.clone() else {
+        close_sheet(app);
+        return;
+    };
+    let playlists = app.library.playlists.clone();
+    // Absolute geometry: a `Frame` with min-height grows BELOW short content,
+    // so flow-only layouts leave the buttons floating with dead space under
+    // them. The dialog rect is recomputed exactly like `modal` places it, and
+    // the list, the bottom divider and the footer are pinned to it — the
+    // buttons become a real footer on the window's lower edge.
+    let size = sheet_size(ctx, Vec2::new(440.0, 680.0));
+    let win = Rect::from_center_size(ctx.screen_rect().center(), size);
+    // Flow header above: 26 top pad + 48 header row + 14 gap + 1 divider.
+    let list_top = win.top() + 89.0 + 12.0;
+    let divider_y = win.bottom() - 70.0;
+    let list_rect = Rect::from_min_max(
+        Pos2::new(win.min.x, list_top),
+        Pos2::new(win.max.x, divider_y - 12.0),
+    );
+    let footer_rect = Rect::from_min_max(
+        Pos2::new(win.min.x, divider_y + 14.0),
+        Pos2::new(win.max.x, divider_y + 50.0),
+    );
+    let mut apply = false;
+    let mut cancel = false;
+    modal(ctx, "sheet-room-playlists", size, |ui| {
+        ui.add_space(26.0);
+        ui.allocate_ui_with_layout(
+            Vec2::new(size.x, 48.0),
+            Layout::left_to_right(Align::Center),
+            |ui| {
+                ui.add_space(H_PAD);
+                header_icon(ui, Icon::MusicList);
+                ui.add_space(12.0);
+                sheet_title(
+                    ui,
+                    "Плейлисты в очередь",
+                    Some(
+                        "Выбранные плейлисты добавятся в очередь комнаты одним списком".to_string(),
+                    ),
+                );
+            },
+        );
+        ui.add_space(14.0);
+        plain_divider(ui);
+        if playlists.is_empty() {
+            let title = ui.painter().layout_no_wrap(
+                "В библиотеке нет плейлистов".to_string(),
+                Theme::bold(13.5),
+                Theme::TEXT,
+            );
+            let subtitle = ui.painter().layout_no_wrap(
+                "Создайте плейлист — затем он появится здесь.".to_string(),
+                Theme::font(12.0),
+                Theme::TEXT_SECONDARY,
+            );
+            ui.painter().galley(
+                Pos2::new(
+                    list_rect.center().x - title.size().x * 0.5,
+                    list_rect.center().y - 26.0,
+                ),
+                title,
+                Theme::TEXT,
+            );
+            ui.painter().galley(
+                Pos2::new(
+                    list_rect.center().x - subtitle.size().x * 0.5,
+                    list_rect.center().y + 2.0,
+                ),
+                subtitle,
+                Theme::TEXT_SECONDARY,
+            );
+        } else {
+            // List pinned to its own absolute band of the dialog; the viewport
+            // height is forced (min_scrolled_height) so the band is always
+            // filled, regardless of playlist count or nested layout math.
+            ui.allocate_new_ui(UiBuilder::new().max_rect(list_rect), |ui| {
+                ScrollArea::vertical()
+                    .id_salt("room-playlist-list")
+                    .auto_shrink([false, false])
+                    .max_height(list_rect.height())
+                    .min_scrolled_height(list_rect.height())
+                    .show(ui, |ui| {
+                        ui.spacing_mut().item_spacing.y = 4.0;
+                        // Small top inset so the first row never touches the
+                        // header divider.
+                        ui.add_space(12.0);
+                        for playlist in &playlists {
+                            let picked = selected.contains(&playlist.id);
+                            let (row, response) = ui.allocate_exact_size(
+                                Vec2::new(list_rect.width(), 38.0),
+                                Sense::click(),
+                            );
+                            let rect = Rect::from_min_max(
+                                Pos2::new(row.left() + H_PAD, row.top()),
+                                Pos2::new(row.right() - H_PAD, row.bottom()),
+                            );
+                            if picked {
+                                ui.painter().rect_filled(rect, 11.0, Theme::SELECT_FILL);
+                            } else if response.hovered() {
+                                ui.painter().rect_filled(
+                                    rect,
+                                    11.0,
+                                    Color32::from_rgb(0x13, 0x13, 0x13),
+                                );
+                            }
+                            icons::paint(
+                                ui.painter(),
+                                Rect::from_center_size(
+                                    Pos2::new(rect.left() + 17.0, rect.center().y),
+                                    Vec2::splat(15.0),
+                                ),
+                                if picked {
+                                    Icon::CheckCircle
+                                } else {
+                                    Icon::Circle
+                                },
+                                if picked {
+                                    Theme::ACCENT
+                                } else {
+                                    Theme::TEXT_TERTIARY
+                                },
+                                1.2,
+                            );
+                            let name_galley = widgets::ellipsized(
+                                ui,
+                                &playlist.name,
+                                if picked {
+                                    Theme::bold(13.0)
+                                } else {
+                                    Theme::font(13.0)
+                                },
+                                Theme::TEXT,
+                                rect.right() - 46.0 - (rect.left() + 36.0),
+                            );
+                            ui.painter().galley(
+                                Pos2::new(
+                                    rect.left() + 36.0,
+                                    rect.center().y - name_galley.size().y * 0.5,
+                                ),
+                                name_galley,
+                                Theme::TEXT,
+                            );
+                            let count = ui.painter().layout_no_wrap(
+                                playlist.track_ids.len().to_string(),
+                                Theme::mono(11.5),
+                                Theme::TEXT_TERTIARY,
+                            );
+                            ui.painter().galley(
+                                Pos2::new(
+                                    rect.right() - 10.0 - count.size().x,
+                                    rect.center().y - count.size().y * 0.5,
+                                ),
+                                count,
+                                Theme::TEXT_TERTIARY,
+                            );
+                            if response.clicked() {
+                                if picked {
+                                    selected.remove(&playlist.id);
+                                } else {
+                                    selected.insert(playlist.id);
+                                }
+                            }
+                        }
+                    });
+            });
+        }
+        // Bottom divider + button row pinned to the dialog's lower edge: this
+        // is the footer, independent of how tall the list ended up being.
+        let footer_divider = Rect::from_min_max(
+            Pos2::new(win.min.x, divider_y),
+            Pos2::new(win.max.x, divider_y + 1.0),
+        );
+        ui.allocate_rect(footer_divider, Sense::hover());
+        ui.painter()
+            .rect_filled(footer_divider, 0.0, white_alpha(20));
+        ui.allocate_new_ui(
+            UiBuilder::new()
+                .max_rect(footer_rect)
+                .layout(Layout::left_to_right(Align::Center)),
+            |ui| {
+                split_footer(
+                    ui,
+                    |ui| {
+                        if widgets::capsule_button(ui, "Отмена", None, 36.0, 13.0, None, true)
+                            .clicked()
+                        {
+                            cancel = true;
+                        }
+                    },
+                    |ui| {
+                        let enabled = !selected.is_empty();
+                        if widgets::capsule_button(
+                            ui,
+                            "Добавить",
+                            Some(Icon::Plus),
+                            36.0,
+                            13.0,
+                            Some(Theme::ACCENT_TINT),
+                            enabled,
+                        )
+                        .clicked()
+                            && enabled
+                        {
+                            apply = true;
+                        }
+                    },
+                );
+            },
+        );
+    });
+    app.ui.room_picker = Some(selected.clone());
+    if apply {
+        let ids: Vec<uuid::Uuid> = selected.iter().copied().collect();
+        close_sheet(app);
+        app.room_add_playlists(ids);
+    } else if cancel {
+        close_sheet(app);
     }
 }
 
@@ -1830,6 +2066,78 @@ fn rename_playlist(app: &mut App, ctx: &egui::Context, id: uuid::Uuid) {
     app.ui.rename = Some((id, name.clone()));
     if save {
         app.rename_playlist(id, &name);
+        close_sheet(app);
+    } else if cancel {
+        close_sheet(app);
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Confirm: clear the room queue
+// ---------------------------------------------------------------------------
+
+fn confirm_clear_queue(app: &mut App, ctx: &egui::Context) {
+    let listeners = app.rooms.listeners;
+    let count = app
+        .rooms
+        .snapshot
+        .as_ref()
+        .map(|s| s.queue.len())
+        .unwrap_or(0);
+    let mut confirm = false;
+    let mut cancel = false;
+    // Content-sized: header + divider + footer with even padding — a taller
+    // min-height only leaves dead space under the buttons.
+    modal(ctx, "sheet-confirm-queue", Vec2::new(440.0, 150.0), |ui| {
+        ui.add_space(26.0);
+        ui.horizontal(|ui| {
+            ui.add_space(H_PAD);
+            header_icon(ui, Icon::Trash);
+            ui.add_space(12.0);
+            sheet_title(
+                ui,
+                "Очистить очередь",
+                Some(format!(
+                    "С сервера будут удалены все треки комнаты ({count}){}. Действие нельзя отменить.",
+                    if listeners > 0 {
+                        format!(", их слушают: {listeners}")
+                    } else {
+                        String::new()
+                    }
+                )),
+            );
+        });
+        ui.add_space(14.0);
+        plain_divider(ui);
+        ui.add_space(14.0);
+        split_footer(
+            ui,
+            |ui| {
+                if widgets::capsule_button(ui, "Отмена", None, 36.0, 13.0, None, true).clicked()
+                {
+                    cancel = true;
+                }
+            },
+            |ui| {
+                if widgets::capsule_button(
+                    ui,
+                    "Очистить",
+                    Some(Icon::Trash),
+                    36.0,
+                    13.0,
+                    Some(Color32::from_rgba_unmultiplied(0xFF, 0x6B, 0x72, 115)),
+                    true,
+                )
+                .clicked()
+                {
+                    confirm = true;
+                }
+            },
+        );
+        ui.add_space(14.0);
+    });
+    if confirm {
+        app.room_clear_queue();
         close_sheet(app);
     } else if cancel {
         close_sheet(app);

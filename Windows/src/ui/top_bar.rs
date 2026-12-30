@@ -6,7 +6,7 @@ use egui::{
 
 use super::icons::{self, Icon};
 use super::theme::Theme;
-use super::widgets::{self, white_alpha};
+use super::widgets;
 use crate::app::App;
 use crate::paths::APP_VERSION;
 
@@ -56,7 +56,6 @@ fn title(app: &mut App, ui: &mut Ui, rect: Rect) {
             app.ui.version_reveal = !app.ui.version_reveal;
         }
     }
-    response.on_hover_text("Нажмите трижды, чтобы показать версию сборки");
 
     let font = Theme::bold(17.0);
     let galley = ui
@@ -93,7 +92,7 @@ fn link_field(app: &mut App, ui: &mut Ui, rect: Rect) {
     );
     let focused = app.ui.link_has_focus;
     let fill = if focused {
-        Color32::from_rgba_unmultiplied(0x7C, 0x5C, 0xFF, 60)
+        Color32::from_rgb(0x2F, 0x29, 0x43)
     } else {
         Theme::FIELD
     };
@@ -114,9 +113,8 @@ fn link_field(app: &mut App, ui: &mut Ui, rect: Rect) {
         Vec2::new(24.0, 28.0),
     );
     let icon_response = child.interact(icon_rect, Id::new("link-pick"), Sense::click());
-    if icon_response.hovered() {
-        child.painter().rect_filled(icon_rect, 6.0, white_alpha(18));
-    }
+    // No hover plate on the icon: it lives inside the field and only opens
+    // the path picker on click.
     icons::paint(
         child.painter(),
         icon_rect.shrink(6.0),
@@ -127,6 +125,10 @@ fn link_field(app: &mut App, ui: &mut Ui, rect: Rect) {
     if icon_response.clicked() {
         app.ui.path_menu_open = !app.ui.path_menu_open;
         app.ui.path_menu_pos = Some(icon_rect.left_bottom() + Vec2::new(0.0, 6.0));
+        // The click that opened the menu must not be treated as an outside
+        // click on the very same frame (it used to close the menu instantly,
+        // so the picker never appeared).
+        app.ui.path_menu_skip_outside = app.ui.path_menu_open;
     }
     icon_response.on_hover_text("Выбрать файл или папку");
     child.add_space(24.0);
@@ -165,7 +167,7 @@ fn link_field(app: &mut App, ui: &mut Ui, rect: Rect) {
     let can_submit = !app.link_input.trim().is_empty() && !app.is_adding;
     let add_response = ui.interact(add_rect, Id::new("link-add"), Sense::click());
     let add_fill = if can_submit {
-        Theme::ACCENT_TINT
+        Color32::from_rgb(0x2F, 0x29, 0x43)
     } else if add_response.hovered() {
         Color32::from_rgb(0x1F, 0x1F, 0x1F)
     } else {
@@ -244,12 +246,18 @@ fn path_menu(app: &mut App, ui: &mut Ui) {
         });
     if let Some(action) = action {
         app.ui.path_menu_open = false;
+        app.ui.path_menu_skip_outside = false;
         match action {
             0 => choose_files(app),
             _ => choose_folder(app),
         }
     } else if ui.input(|i| i.pointer.any_click()) {
-        if let Some(pointer) = ui.ctx().pointer_latest_pos() {
+        // Skip exactly the frame in which the icon click opened the menu —
+        // otherwise the same click is seen as "outside" and the menu closes
+        // before it is ever visible.
+        if app.ui.path_menu_skip_outside {
+            app.ui.path_menu_skip_outside = false;
+        } else if let Some(pointer) = ui.ctx().pointer_latest_pos() {
             if !response.response.rect.contains(pointer) {
                 app.ui.path_menu_open = false;
             }

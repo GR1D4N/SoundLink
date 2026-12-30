@@ -805,7 +805,9 @@ impl App {
         let Some(saved) = self.streams.saved.iter().find(|s| s.id == id).cloned() else {
             return;
         };
-        let cleaned = nick.trim().to_string();
+        // The login field is clamped to NICK_MAX_CHARS; belt and braces here so
+        // any other entry point (dev hooks, scripted joins) cannot exceed it.
+        let cleaned = crate::streams::clamped_nick(nick.trim()).trim().to_string();
         if cleaned.is_empty() {
             self.streams.login_error = Some("Введите ник".into());
             return;

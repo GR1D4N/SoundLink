@@ -116,6 +116,13 @@ impl DevState {
                         app.ui.sheet = Sheet::RenamePlaylist(playlist.id);
                     }
                 }
+                "roomplaylists" => {
+                    app.ui.room_picker = Some(HashSet::new());
+                    app.ui.sheet = Sheet::RoomPlaylistPicker;
+                }
+                "confirmqueue" => {
+                    app.ui.sheet = Sheet::ConfirmClearQueue;
+                }
                 "control" => {
                     let saved = crate::model::SavedStream {
                         id: "AbCdEf012345".into(),

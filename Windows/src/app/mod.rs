@@ -42,6 +42,10 @@ pub enum Sheet {
     StreamCreate,
     StreamControl(String),
     RenamePlaylist(Uuid),
+    /// Confirmation before clearing the whole server-side room queue.
+    ConfirmClearQueue,
+    /// Pick local playlists to push into the active room's queue.
+    RoomPlaylistPicker,
 }
 
 #[derive(Clone)]
@@ -164,6 +168,7 @@ pub struct UiState {
     pub search_has_focus: bool,
     pub path_menu_open: bool,
     pub path_menu_pos: Option<egui::Pos2>,
+    pub path_menu_skip_outside: bool,
     pub last_link_focus_request: u64,
     pub picker_came_from_selection: bool,
     pub track_edit_focus: bool,
@@ -174,6 +179,8 @@ pub struct UiState {
     pub control_chat_focus: bool,
     pub room_add_text: String,
     pub room_add_focus: bool,
+    /// Multi-selection for the "add playlists to queue" sheet (room view).
+    pub room_picker: Option<HashSet<Uuid>>,
     pub stream_login_nick: String,
     pub stream_login_focus: bool,
     pub stream_chat_draft: String,
@@ -202,6 +209,7 @@ impl Default for UiState {
             search_has_focus: false,
             path_menu_open: false,
             path_menu_pos: None,
+            path_menu_skip_outside: false,
             last_link_focus_request: 0,
             picker_came_from_selection: false,
             track_edit_focus: false,
@@ -212,6 +220,7 @@ impl Default for UiState {
             control_chat_focus: false,
             room_add_text: String::new(),
             room_add_focus: false,
+            room_picker: None,
             stream_login_nick: String::new(),
             stream_login_focus: false,
             stream_chat_draft: String::new(),
@@ -663,6 +672,39 @@ impl App {
         }
         self.request_save();
         self.show_toast("Плейлист удалён", false);
+    }
+
+    /// Deletes the playlist together with every track it contained — the full
+    /// "remove from library" action from the sidebar context menu.
+    pub fn delete_playlist_from_library(&mut self, id: Uuid) {
+        let Some(playlist) = self.library.playlists.iter().find(|p| p.id == id).cloned() else {
+            return;
+        };
+        let track_ids: HashSet<Uuid> = playlist.track_ids.iter().copied().collect();
+        if let Some(current) = self.playback.current.as_ref() {
+            if track_ids.contains(&current.id) {
+                self.stop_playback();
+            }
+        }
+        self.delete_playlist(id);
+        // `remove_tracks_from_library` reports its own count; the playlist toast
+        // is replaced by the combined summary below.
+        self.remove_tracks_from_library(&track_ids);
+        if track_ids.is_empty() {
+            self.show_toast(
+                format!("Плейлист «{}» удалён из библиотеки", playlist.name),
+                false,
+            );
+        } else {
+            self.show_toast(
+                format!(
+                    "Плейлист «{}» и его треки ({}) удалены из библиотеки",
+                    playlist.name,
+                    track_ids.len()
+                ),
+                false,
+            );
+        }
     }
 
     /// Reorders playlists by dropping the dragged playlist onto another row.

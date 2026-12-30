@@ -635,6 +635,126 @@ fn merge_warning(current: &mut Option<String>, note: impl AsRef<str>) {
     }
 }
 
+/// Pushes content into a room: source URLs (server parses them), uploads for
+/// local files, one batch add for link tracks, and an optional autoplay kick.
+/// Reused by create_room and by the "add playlists to queue" flow on an
+/// existing room (`start_playback: false` there — an established queue must
+/// not be interrupted). Returns a warning for partial failures; a hard error
+/// only when the batch add itself failed.
+pub async fn seed_room(
+    net: &Net,
+    server: &str,
+    room_id: &str,
+    host_token: &str,
+    sources: &[String],
+    local_tracks: &[Track],
+    local_files: &HashMap<Uuid, std::path::PathBuf>,
+    limits: &mut HashMap<String, i64>,
+    start_playback: bool,
+) -> Result<Option<String>, AppError> {
+    let mut warning: Option<String> = None;
+    for source in sources.iter().map(|s| s.trim()).filter(|s| !s.is_empty()) {
+        let result = rest(
+            net,
+            "POST",
+            server,
+            &format!("/api/v1/rooms/{room_id}/tracks/addURL"),
+            Some(host_token),
+            Some(json!({"url": source})),
+            None,
+        )
+        .await;
+        if let Err(error) = result {
+            if warning.is_none() {
+                let short: String = source.chars().take(40).collect();
+                warning = Some(format!("Источник «{short}…»: {}", error.message));
+            }
+        }
+    }
+
+    let mut remote_seeds: Vec<Track> = Vec::new();
+    // Files that never reach the server are reported back as a warning instead
+    // of being swallowed by the upload call.
+    let mut not_uploaded: Vec<String> = Vec::new();
+    for track in local_tracks {
+        if let Some(file) = local_files.get(&track.id) {
+            let limit = resolve_upload_limit(net, server, limits).await;
+            let size = std::fs::metadata(file).map(|m| m.len()).unwrap_or(0);
+            if size >= (limit as u64) * 1024 * 1024 {
+                not_uploaded.push(format!(
+                    "файл «{}» больше {limit} МБ",
+                    track.display_title()
+                ));
+                continue;
+            }
+            if let Err(error) = upload_file(net, file, track, server, room_id, host_token).await {
+                not_uploaded.push(format!(
+                    "файл «{}»: {}",
+                    track.display_title(),
+                    error.message
+                ));
+            }
+        } else {
+            remote_seeds.push(track.clone());
+        }
+    }
+    if !not_uploaded.is_empty() {
+        let first = not_uploaded.first().cloned().unwrap_or_default();
+        merge_warning(
+            &mut warning,
+            format!(
+                "Не загружено файлов: {} (первая: {first})",
+                not_uploaded.len()
+            ),
+        );
+    }
+    if !remote_seeds.is_empty() {
+        let _ = rest(
+            net,
+            "POST",
+            server,
+            &format!("/api/v1/rooms/{room_id}/tracks/add"),
+            Some(host_token),
+            Some(json!({"tracks": remote_seeds})),
+            None,
+        )
+        .await?;
+    }
+    if start_playback {
+        if let Ok(state) = rest(
+            net,
+            "GET",
+            server,
+            &format!("/api/v1/rooms/{room_id}"),
+            Some(host_token),
+            None,
+            None,
+        )
+        .await
+        {
+            let queue_empty = state
+                .get("room")
+                .and_then(|r| r.get("queue"))
+                .and_then(|q| q.as_array())
+                .map(|q| q.is_empty())
+                .unwrap_or(true);
+            if !queue_empty {
+                let _ = rest(
+                    net,
+                    "POST",
+                    server,
+                    &format!("/api/v1/rooms/{room_id}/play"),
+                    Some(host_token),
+                    Some(json!({})),
+                    None,
+                )
+                .await;
+            }
+        }
+    }
+    Ok(warning)
+}
+
 pub async fn create_room(
     net: &Net,
     server_raw: &str,
@@ -686,124 +806,35 @@ pub async fn create_room(
         last_joined_at: Some(crate::model::now()),
     };
 
-    let mut warning: Option<String> = None;
-    let seeding = async {
-        for source in sources.iter().map(|s| s.trim()).filter(|s| !s.is_empty()) {
-            let result = rest(
-                net,
-                "POST",
-                &server,
-                &format!("/api/v1/rooms/{}/tracks/addURL", room.id),
-                Some(&host_token),
-                Some(json!({"url": source})),
-                None,
-            )
-            .await;
-            if let Err(error) = result {
-                if warning.is_none() {
-                    let short: String = source.chars().take(40).collect();
-                    warning = Some(format!("Источник «{short}…»: {}", error.message));
-                }
-            }
-        }
-
-        let mut remote_seeds: Vec<Track> = Vec::new();
-        // Files that never reach the server are reported back as a warning instead
-        // of being swallowed by the upload call.
-        let mut not_uploaded: Vec<String> = Vec::new();
-        for track in local_tracks {
-            if let Some(file) = local_files.get(&track.id) {
-                let limit = resolve_upload_limit(net, &server, &mut limits).await;
-                let size = std::fs::metadata(file).map(|m| m.len()).unwrap_or(0);
-                if size >= (limit as u64) * 1024 * 1024 {
-                    not_uploaded.push(format!(
-                        "файл «{}» больше {limit} МБ",
-                        track.display_title()
-                    ));
-                    continue;
-                }
-                if let Err(error) =
-                    upload_file(net, file, track, &server, &room.id, &host_token).await
-                {
-                    not_uploaded.push(format!(
-                        "файл «{}»: {}",
-                        track.display_title(),
-                        error.message
-                    ));
-                }
-            } else {
-                remote_seeds.push(track.clone());
-            }
-        }
-        if !not_uploaded.is_empty() {
-            let first = not_uploaded.first().cloned().unwrap_or_default();
-            merge_warning(
-                &mut warning,
-                format!(
-                    "Не загружено файлов: {} (первая: {first})",
-                    not_uploaded.len()
-                ),
-            );
-        }
-        if !remote_seeds.is_empty() {
-            let _ = rest(
-                net,
-                "POST",
-                &server,
-                &format!("/api/v1/rooms/{}/tracks/add", room.id),
-                Some(&host_token),
-                Some(json!({"tracks": remote_seeds})),
-                None,
-            )
-            .await?;
-        }
-        if let Ok(state) = rest(
-            net,
-            "GET",
-            &server,
-            &format!("/api/v1/rooms/{}", room.id),
-            Some(&host_token),
-            None,
-            None,
-        )
-        .await
-        {
-            let queue_empty = state
-                .get("room")
-                .and_then(|r| r.get("queue"))
-                .and_then(|q| q.as_array())
-                .map(|q| q.is_empty())
-                .unwrap_or(true);
-            if !queue_empty {
-                let _ = rest(
-                    net,
-                    "POST",
-                    &server,
-                    &format!("/api/v1/rooms/{}/play", room.id),
-                    Some(&host_token),
-                    Some(json!({})),
-                    None,
-                )
-                .await;
-            }
-        }
-        Ok::<(), AppError>(())
-    }
+    let seeding = seed_room(
+        net,
+        &server,
+        &room.id,
+        &host_token,
+        sources,
+        local_tracks,
+        local_files,
+        &mut limits,
+        true,
+    )
     .await;
 
-    if let Err(error) = seeding {
-        let _ = rest(
-            net,
-            "DELETE",
-            &server,
-            &format!("/api/v1/rooms/{}", room.id),
-            Some(&host_token),
-            None,
-            Some(Duration::from_secs(10)),
-        )
-        .await;
-        return Err(error);
-    }
+    let warning = match seeding {
+        Ok(warning) => warning,
+        Err(error) => {
+            let _ = rest(
+                net,
+                "DELETE",
+                &server,
+                &format!("/api/v1/rooms/{}", room.id),
+                Some(&host_token),
+                None,
+                Some(Duration::from_secs(10)),
+            )
+            .await;
+            return Err(error);
+        }
+    };
     Ok((saved_room, limits, warning))
 }
 

@@ -901,6 +901,225 @@ impl App {
         });
     }
 
+    /// Adds the picked playlists' tracks to the room queue as one list: local
+    /// files upload, remote links go through a batched `/tracks/add` (the same
+    /// seeding as at room creation, without the autoplay kick).
+    pub fn room_add_playlists(&mut self, playlist_ids: Vec<Uuid>) {
+        if !self.rooms.can_control() {
+            self.show_toast("Недостаточно прав: комната управляется только хостом", true);
+            return;
+        }
+        if playlist_ids.is_empty() {
+            return;
+        }
+        let Some(room) = self.rooms.active_room().cloned() else {
+            return;
+        };
+
+        let mut tracks: Vec<Track> = Vec::new();
+        let mut local_files: HashMap<Uuid, std::path::PathBuf> = HashMap::new();
+        let mut seen = HashSet::new();
+        let mut skipped_local = 0usize;
+        for playlist in self
+            .library
+            .playlists
+            .iter()
+            .filter(|p| playlist_ids.contains(&p.id))
+        {
+            for track_id in &playlist.track_ids {
+                let Some(track) = self.track(*track_id).cloned() else {
+                    continue;
+                };
+                if !seen.insert(track.id) {
+                    continue;
+                }
+                if crate::library::is_local_track(&track) {
+                    match crate::library::local_file_path(&track) {
+                        Some(file) if file.is_file() => {
+                            local_files.insert(track.id, file);
+                            tracks.push(track);
+                        }
+                        _ => skipped_local += 1,
+                    }
+                } else {
+                    tracks.push(track);
+                }
+            }
+        }
+        if tracks.is_empty() {
+            self.show_toast(
+                if skipped_local > 0 {
+                    "Локальные файлы плейлистов не найдены на диске — добавлять нечего"
+                } else {
+                    "В выбранных плейлистах нет треков"
+                },
+                true,
+            );
+            return;
+        }
+        self.rooms.busy = true;
+        let added_count = tracks.len();
+        let net = self.net.clone();
+        let server = room.base();
+        let room_id = room.id.clone();
+        let token = room.token_for_control();
+        let net_task = net.clone();
+        net.spawn(async move {
+            let net = net_task;
+            let mut limits = HashMap::new();
+            let result = rooms::seed_room(
+                &net,
+                &server,
+                &room_id,
+                &token,
+                &[],
+                &tracks,
+                &local_files,
+                &mut limits,
+                false,
+            )
+            .await;
+            net.ui(move |app| {
+                app.rooms.busy = false;
+                for (base, limit) in limits {
+                    app.rooms.upload_limits.insert(base, limit);
+                }
+                match result {
+                    Ok(warning) => {
+                        let mut message = format!(
+                            "В очередь комнаты добавлено: {} {}",
+                            added_count,
+                            tracks_word(added_count as i64)
+                        );
+                        if skipped_local > 0 {
+                            message.push_str(&format!(", без локальных файлов: {skipped_local}"));
+                        }
+                        match warning {
+                            Some(warning) => app.show_toast(format!("{message}. {warning}"), true),
+                            None => app.show_toast(message, false),
+                        }
+                    }
+                    Err(error) => app.show_toast(
+                        format!("Не удалось добавить плейлисты: {}", error.message),
+                        true,
+                    ),
+                }
+            });
+        });
+    }
+
+    // -----------------------------------------------------------------------
+    // Bulk removals (shared rooms): delete the selected tracks / the whole
+    // queue on the server. Same optimistic pattern as [`room_remove_track`]:
+    // tracks vanish immediately and reappear only if the request fails.
+    // -----------------------------------------------------------------------
+
+    pub fn room_remove_tracks(&mut self, ids: Vec<Uuid>) {
+        if !self.rooms.can_control() {
+            self.show_toast("Недостаточно прав: комната управляется только хостом", true);
+            return;
+        }
+        if ids.is_empty() {
+            return;
+        }
+        let Some(room) = self.rooms.active_room().cloned() else {
+            return;
+        };
+        for id in &ids {
+            self.rooms.mark_removing(*id);
+        }
+        self.rooms.clear_selection();
+        let track_ids: Vec<String> = ids.iter().map(|id| id.to_string()).collect();
+        let net = self.net.clone();
+        let token = room.token_for_control();
+        let server = room.base();
+        let room_id = room.id.clone();
+        let net_task = net.clone();
+        net.spawn(async move {
+            let net = net_task;
+            let result = rooms::rest(
+                &net,
+                "POST",
+                &server,
+                &format!("/api/v1/rooms/{room_id}/removeTracks"),
+                Some(&token),
+                Some(json!({ "trackIDs": track_ids })),
+                None,
+            )
+            .await;
+            net.ui(move |app| {
+                if app.rooms.active_id.as_deref() != Some(room_id.as_str()) {
+                    return;
+                }
+                if let Err(error) = result {
+                    for id in &ids {
+                        app.rooms.clear_removing(id);
+                    }
+                    app.show_toast(format!("Не удалось удалить треки: {}", error.message), true);
+                }
+            });
+        });
+    }
+
+    pub fn room_clear_queue(&mut self) {
+        if !self.rooms.can_control() {
+            self.show_toast("Недостаточно прав: комната управляется только хостом", true);
+            return;
+        }
+        let Some(room) = self.rooms.active_room().cloned() else {
+            return;
+        };
+        let ids: Vec<Uuid> = self
+            .rooms
+            .queue_tracks()
+            .into_iter()
+            .map(|t| t.id)
+            .collect();
+        if ids.is_empty() {
+            self.show_toast("Очередь уже пуста", false);
+            return;
+        }
+        for id in &ids {
+            self.rooms.mark_removing(*id);
+        }
+        self.rooms.clear_selection();
+        let net = self.net.clone();
+        let token = room.token_for_control();
+        let server = room.base();
+        let room_id = room.id.clone();
+        let net_task = net.clone();
+        net.spawn(async move {
+            let net = net_task;
+            let result = rooms::rest(
+                &net,
+                "POST",
+                &server,
+                &format!("/api/v1/rooms/{room_id}/clearQueue"),
+                Some(&token),
+                Some(json!({})),
+                None,
+            )
+            .await;
+            net.ui(move |app| {
+                if app.rooms.active_id.as_deref() != Some(room_id.as_str()) {
+                    return;
+                }
+                match result {
+                    Ok(_) => app.show_toast("Очередь комнаты очищена", false),
+                    Err(error) => {
+                        for id in &ids {
+                            app.rooms.clear_removing(id);
+                        }
+                        app.show_toast(
+                            format!("Не удалось очистить очередь: {}", error.message),
+                            true,
+                        );
+                    }
+                }
+            });
+        });
+    }
+
     // -----------------------------------------------------------------------
     // Player projection
     // -----------------------------------------------------------------------

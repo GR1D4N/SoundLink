@@ -10,7 +10,7 @@ use egui::{
 use super::icons::{self, Icon};
 use super::theme::Theme;
 use super::widgets::{self, white_alpha};
-use crate::app::App;
+use crate::app::{App, Sheet};
 use crate::model::{StreamChatMessage, Track};
 use crate::rooms::Connection;
 use crate::util::TimeFormat;
@@ -753,6 +753,26 @@ fn room_header(app: &mut App, ui: &mut Ui, tracks: &[Track]) {
                                 app.rooms.clear_selection();
                                 app.add_room_tracks_to_library(selected);
                             }
+                            if app.rooms.can_control()
+                                && widgets::capsule_button(
+                                    ui,
+                                    "Удалить",
+                                    Some(Icon::Trash),
+                                    36.0,
+                                    12.5,
+                                    None,
+                                    true,
+                                )
+                                .clicked()
+                            {
+                                let ids: Vec<uuid::Uuid> = app
+                                    .rooms
+                                    .selected_tracks_in_queue()
+                                    .into_iter()
+                                    .map(|t| t.id)
+                                    .collect();
+                                app.room_remove_tracks(ids);
+                            }
                             let (rect, _) =
                                 ui.allocate_exact_size(Vec2::new(118.0, 36.0), Sense::hover());
                             ui.painter().rect_filled(
@@ -796,6 +816,21 @@ fn room_header(app: &mut App, ui: &mut Ui, tracks: &[Track]) {
                             if response.clicked() {
                                 app.room_shuffle();
                             }
+                            // Right-to-left layout: this lands directly left of the
+                            // shuffle button. It opens the styled confirmation sheet.
+                            if widgets::capsule_button(
+                                ui,
+                                "Очистить очередь",
+                                Some(Icon::Trash),
+                                36.0,
+                                12.0,
+                                None,
+                                true,
+                            )
+                            .clicked()
+                            {
+                                app.ui.sheet = Sheet::ConfirmClearQueue;
+                            }
                         }
                     },
                 );
@@ -831,11 +866,18 @@ fn room_add_field(app: &mut App, ui: &mut Ui) {
             .layout(Layout::left_to_right(Align::Center)),
     );
     child.spacing_mut().item_spacing.x = 10.0;
-    let plus_rect = Rect::from_center_size(
-        Pos2::new(inner.left() + 7.0, inner.center().y),
-        Vec2::splat(14.0),
-    );
+    // The leading "+" opens the playlist picker. It deliberately gets no
+    // hover plate — the field itself is the visual anchor.
+    let plus_center = Pos2::new(inner.left() + 7.0, inner.center().y);
+    let plus_rect = Rect::from_center_size(plus_center, Vec2::splat(14.0));
+    let plus_hit = Rect::from_center_size(plus_center, Vec2::new(22.0, 28.0));
+    let plus = child.interact(plus_hit, Id::new("room-add-playlists"), Sense::click());
     icons::paint(child.painter(), plus_rect, Icon::Plus, Theme::ACCENT, 1.3);
+    if plus.clicked() {
+        app.ui.room_picker = Some(std::collections::HashSet::new());
+        app.ui.sheet = Sheet::RoomPlaylistPicker;
+    }
+    plus.on_hover_text("Добавить плейлисты в очередь…");
     child.add_space(17.0);
     let response = child.add(
         TextEdit::singleline(&mut app.ui.room_add_text)
@@ -883,7 +925,10 @@ fn room_add_field(app: &mut App, ui: &mut Ui) {
 fn room_empty_state(app: &mut App, ui: &mut Ui, rect: Rect) {
     let can_control = app.rooms.can_control();
     let cx = rect.center().x;
-    let top = rect.top() + (rect.height() * 0.24).max(100.0);
+    // Anchor below the header and the add-link field (the cursor sits right
+    // after them); anchoring on `rect.top` pushed the hint under the field.
+    let base = ui.cursor().top().max(rect.top() + 40.0);
+    let top = base + ((rect.bottom() - base) * 0.22).max(24.0);
     ui.painter().circle_filled(
         Pos2::new(cx, top + 38.0),
         38.0,
@@ -1042,7 +1087,7 @@ fn stream_login(app: &mut App, ui: &mut Ui, rect: Rect) {
         ui.painter(),
         Rect::from_center_size(Pos2::new(cx, top + 34.0), Vec2::splat(26.0)),
         Icon::Bubble,
-        Theme::ACCENT,
+        Color32::from_rgb(0x13, 0x13, 0x13),
         1.2,
     );
     let title_galley = ui.painter().layout_no_wrap(
@@ -1089,6 +1134,25 @@ fn stream_login(app: &mut App, ui: &mut Ui, rect: Rect) {
             .desired_width(f32::INFINITY)
             .margin(Vec2::ZERO),
     );
+    // Nicknames are capped at NICK_MAX_CHARS (the server truncates the same
+    // way), and pasting longer text is clipped on the spot.
+    let nick_chars = app.ui.stream_login_nick.chars().count();
+    if nick_chars > crate::streams::NICK_MAX_CHARS {
+        app.ui.stream_login_nick = crate::streams::clamped_nick(&app.ui.stream_login_nick);
+    }
+    if nick_chars >= crate::streams::NICK_MAX_CHARS - 3 {
+        ui.painter().text(
+            Pos2::new(field_rect.right() - 10.0, field_rect.center().y),
+            Align2::RIGHT_CENTER,
+            format!(
+                "{}/{}",
+                app.ui.stream_login_nick.chars().count(),
+                crate::streams::NICK_MAX_CHARS
+            ),
+            Theme::mono(10.0),
+            Theme::TEXT_TERTIARY,
+        );
+    }
     app.ui.stream_login_focus = response.has_focus();
     if app.ui.stream_login_focus == false && app.ui.nick_focus {
         response.request_focus();
@@ -1106,7 +1170,7 @@ fn stream_login(app: &mut App, ui: &mut Ui, rect: Rect) {
         button_rect,
         20.0,
         if enabled {
-            Theme::ACCENT_TINT
+            Color32::from_rgb(0x13, 0x13, 0x13)
         } else {
             white_alpha(20)
         },

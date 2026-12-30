@@ -23,6 +23,14 @@ use crate::services::{network_error, AppError};
 /// server's `SL_CHAT_MAX_RUNES`. The input truncates here and the counter
 /// appears well before it.
 pub const CHAT_MAX_CHARS: usize = 1000;
+/// Chat login nickname length cap (matches the server's `MaxNickRunes`).
+pub const NICK_MAX_CHARS: usize = 15;
+
+/// Clips a chat login nickname to `NICK_MAX_CHARS`; counts chars (Unicode
+/// scalars) exactly like the server counts Go runes.
+pub fn clamped_nick(nick: &str) -> String {
+    nick.chars().take(NICK_MAX_CHARS).collect()
+}
 /// Show the length counter once the draft approaches the hard limit.
 pub const CHAT_COUNTER_VISIBLE_FROM: usize = 900;
 /// P5 §2.2: the client-side cooldown is the server `retryAfter` plus 0.5 s
@@ -1001,6 +1009,18 @@ fn notify_state(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn nick_clamp_matches_server_rune_limit() {
+        assert_eq!(NICK_MAX_CHARS, 15);
+        assert_eq!(clamped_nick("короткий"), "короткий");
+        let exact = "а".repeat(15);
+        assert_eq!(clamped_nick(&exact), exact);
+        let long = "😀".repeat(20);
+        let clamped = clamped_nick(&long);
+        assert_eq!(clamped.chars().count(), 15);
+        assert_eq!(clamped, "😀".repeat(15));
+    }
 
     #[test]
     fn retry_after_header_parses_seconds() {
