@@ -8,6 +8,27 @@ enum PlayerBarLayout {
     static var overlayHeight: CGFloat { height + bottomMargin }
 }
 
+/// Hover hint that can be switched off: in a room the player bar drops all
+/// tooltips (the transport is shared, the icons already say what they do).
+private struct PlayerHint: ViewModifier {
+    let hidden: Bool
+    let text: String
+
+    func body(content: Content) -> some View {
+        if hidden {
+            content
+        } else {
+            content.help(text)
+        }
+    }
+}
+
+extension View {
+    fileprivate func playerHint(_ text: String, hidden: Bool) -> some View {
+        modifier(PlayerHint(hidden: hidden, text: text))
+    }
+}
+
 struct PlayerBar: View {
     @Environment(AudioPlayer.self) private var player
     @Environment(RoomsStore.self) private var rooms
@@ -24,6 +45,13 @@ struct PlayerBar: View {
     /// Live-stream listening: only pause/resume and the local volume remain.
     private var isLiveListening: Bool {
         streams.listeningStreamID != nil
+    }
+
+    /// While a room is open the transport is shared with everyone, and hover
+    /// hints on «назад / пауза / вперёд» only add noise to the listening view —
+    /// so the player bar shows no tooltips at all in a room.
+    private var hintsHidden: Bool {
+        rooms.activeRoomID != nil
     }
 
     var body: some View {
@@ -165,7 +193,7 @@ struct PlayerBar: View {
         .buttonStyle(.plain)
         .focusEffectDisabled()
         .disabled(player.currentTrack == nil && player.queue.isEmpty)
-        .help(player.isPlaying ? "Пауза" : "Воспроизвести")
+        .playerHint(player.isPlaying ? "Пауза" : "Воспроизвести", hidden: hintsHidden)
     }
 
     /// Single repeat mode: toggles looping of the current track.
@@ -182,7 +210,10 @@ struct PlayerBar: View {
         }
         .buttonStyle(.plain)
         .focusEffectDisabled()
-        .help(player.isRepeatEnabled ? "Повтор текущего трека включён" : "Повторять текущий трек")
+        .playerHint(
+            player.isRepeatEnabled ? "Повтор текущего трека включён" : "Повторять текущий трек",
+            hidden: hintsHidden
+        )
     }
 
     private func controlButton(_ icon: String, size: CGFloat, help: String, action: @escaping () -> Void) -> some View {
@@ -196,7 +227,7 @@ struct PlayerBar: View {
         }
         .buttonStyle(.plain)
         .focusEffectDisabled()
-        .help(help)
+        .playerHint(help, hidden: hintsHidden)
     }
 
     // MARK: - Right: volume
@@ -218,7 +249,10 @@ struct PlayerBar: View {
             }
             .buttonStyle(.plain)
             .focusEffectDisabled()
-            .help(player.volume <= 0.001 ? "Включить звук" : "Выключить звук")
+            .playerHint(
+                player.volume <= 0.001 ? "Включить звук" : "Выключить звук",
+                hidden: hintsHidden
+            )
             Slider(value: $player.volume, in: 0...1)
                 .controlSize(.small)
                 .tint(Theme.accent)
