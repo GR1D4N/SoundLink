@@ -725,6 +725,9 @@ impl App {
             return;
         }
         self.playback.mode = PlaybackMode::Library;
+        // Leaving the room drops the server authority: the rate trim must stop
+        // with it, personal playback runs at face speed.
+        self.player.send(PlayerCommand::SyncTrim(0.0));
         self.stop_playback();
     }
 

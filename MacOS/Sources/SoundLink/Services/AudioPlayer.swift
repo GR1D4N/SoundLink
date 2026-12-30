@@ -415,6 +415,30 @@ final class AudioPlayer {
         pauseLocal()
     }
 
+    /// Steers the room playhead onto the server transport by nudging the AVPlayer
+    /// rate a few percent instead of issuing corrective seeks: every seek on a
+    /// proxied HTTP stream re-opens and re-buffers, reintroducing roughly the
+    /// delay it tried to remove, so seek-based correction of sub-second drift
+    /// only jittered the track and never converged. Positive `fraction` speeds up
+    /// (local lags the server), negative slows down, `0` restores 1.0.
+    func applyRoomSyncTrim(_ fraction: Double) {
+        guard mode == .room else { return }
+        // Outside audible room playback the rate is owned by play/pause itself.
+        if !isPlaying { return }
+        let target = 1.0 + fraction
+        let clamped: Double
+        if target < 1.0, player.currentItem?.canPlaySlowForward != true {
+            // Slow-forward unsupported: a leading local playhead is caught by the
+            // next reload or the hard-seek band, not by stalling the audio.
+            clamped = min(max(target, 1.0), 1.25)
+        } else {
+            clamped = min(max(target, 0.8), 1.25)
+        }
+        if abs(Double(player.rate) - clamped) > 0.004 {
+            player.rate = Float(clamped)
+        }
+    }
+
     /// Applies a server position without echoing a command back.
     func syncPosition(_ seconds: Double) {
         seekLocal(to: seconds)

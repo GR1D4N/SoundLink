@@ -104,22 +104,16 @@ final class RoomsStore {
     /// tick after the stall clears performs exactly one resync to the live
     /// server position.
     @ObservationIgnored private var resyncAfterStall = false
-    /// Set when `welcome` lands on a playing room: the first pong on this socket
-    /// must realign the playhead — until then `clockOffset` is not yet
-    /// established for the new (re)connection, and the position derived from the
-    /// welcome snapshot carries the raw machine-to-server clock skew. On an idle
-    /// room no further `state` arrives, so without this the skew sticks until the
-    /// next transport mutation — exactly the ~1 s mismatch seen after rejoining.
-    @ObservationIgnored private var resyncAfterPong = false
-    /// One-shot exact alignment at the first tick where audio actually plays:
-    /// the join-time seek cannot account for the ticket fetch and stream priming
-    /// that follow it, and the resulting lag sits below the corrective-seek
-    /// threshold and never heals on its own.
-    @ObservationIgnored private var snapAfterStart = false
-    /// Consecutive reconcile ticks with drift in (0.5, 2.5] s while audio is
-    /// advancing — persistent small drift must still converge.
-    @ObservationIgnored private var driftStrikes = 0
-    @ObservationIgnored private var lastReconcilePos: Double?
+    /// Timestamp of the last gapful corrective seek, for the cooldown that stops
+    /// seeks from chaining against the re-buffering gaps they themselves create.
+    @ObservationIgnored private var lastCorrectionSeek: Date?
+    /// Sync steering bands, mirroring the Windows client.
+    private static let syncDeadbandSecs: Double = 0.12
+    private static let syncSeekSecs: Double = 2.0
+    private static let syncTrimGain: Double = 0.12
+    private static let syncTrimMin: Double = 0.02
+    private static let syncTrimMax: Double = 0.12
+    private static let seekCooldownSecs: TimeInterval = 5
 
     private let roomsURL: URL
     private let saveQueue = DispatchQueue(label: "soundlink.rooms.persist")
@@ -185,13 +179,57 @@ final class RoomsStore {
         return snap.tracks.first { $0.serverID == id }
     }
 
-    /// Position on the server transport clock, in seconds.
+    /// Position on the server transport clock, in seconds. Runs off a monotonic
+    /// anchor installed with every accepted server snapshot: `position` advanced
+    /// to `serverTime` at generation, so the playhead is `position + (serverTime
+    /// - updatedAt) + rtt/2 + local elapsed`. No wall clock participates — the
+    /// machine-to-server skew is exactly what used to teleport the playhead of a
+    /// client rejoining a playing room.
     var livePosition: Double {
         guard let pb = snapshot?.playback else { return 0 }
         guard pb.status == "playing" else { return pb.position }
+        if let position = anchorPosition, let at = anchorAt {
+            let elapsed = Double(DispatchTime.now().uptimeNanoseconds - at.uptimeNanoseconds) / 1_000_000_000
+            return position + elapsed
+        }
+        // No anchor yet (first message of a session): wall-clock fallback.
         let nowServer = Date().timeIntervalSince1970 * 1000 + clockOffset * 1000
         let drift = max(0, (nowServer - Double(pb.updatedAtMs)) / 1000)
         return pb.position + drift
+    }
+
+    /// Monotonic anchor state (`DispatchTime`, immune to wall-clock jumps).
+    @ObservationIgnored private var anchorPosition: Double?
+    @ObservationIgnored private var anchorAt: DispatchTime?
+    /// Smoothed WS round-trip; its half is the one-way transit folded into the
+    /// anchor, nothing else.
+    @ObservationIgnored private var rttEwma: TimeInterval = 0
+
+    /// Re-bases the monotonic anchor onto a freshly accepted **server** snapshot.
+    func notePlaybackAnchor(_ pb: RoomPlayback, serverTimeMs: Double?) {
+        guard pb.status == "playing" else {
+            anchorPosition = nil
+            anchorAt = nil
+            return
+        }
+        let age = serverTimeMs
+            .map { min(max(($0 - Double(pb.updatedAtMs)) / 1000, 0), 2) } ?? 0
+        let oneWay = min(max(rttEwma / 2, 0), 0.25)
+        anchorPosition = pb.position + age + oneWay
+        anchorAt = DispatchTime.now()
+    }
+
+    /// Re-anchors after local optimistic writes to `snapshot.playback`: the
+    /// snapshot was written "now", no transit term participates.
+    func noteCurrentPlaybackAnchor() {
+        guard let pb = snapshot?.playback else { return }
+        guard pb.status == "playing" else {
+            anchorPosition = nil
+            anchorAt = nil
+            return
+        }
+        anchorPosition = pb.position
+        anchorAt = DispatchTime.now()
     }
 
     // MARK: - Persistence of joined rooms
@@ -282,10 +320,9 @@ final class RoomsStore {
         clearSelection()
         resetConnectionRetry()
         resyncAfterStall = false
-        resyncAfterPong = false
-        snapAfterStart = false
-        driftStrikes = 0
-        lastReconcilePos = nil
+        lastCorrectionSeek = nil
+        anchorPosition = nil
+        anchorAt = nil
         connectSocket()
         startBackgroundTimers()
     }
@@ -312,10 +349,10 @@ final class RoomsStore {
         connectAttempt = nil
         resetConnectionRetry()
         resyncAfterStall = false
-        resyncAfterPong = false
-        snapAfterStart = false
-        driftStrikes = 0
-        lastReconcilePos = nil
+        lastCorrectionSeek = nil
+        anchorPosition = nil
+        anchorAt = nil
+        playerRef?.applyRoomSyncTrim(0)
         pingTask?.cancel()
         reconcileTask?.cancel()
         playerRef?.exitRoomMode()
@@ -561,6 +598,7 @@ final class RoomsStore {
         )
         snapshot = snap
         invalidateQueueCache()
+        noteCurrentPlaybackAnchor()
         playerRef?.enterRoomMode()
         playerRef?.playRoomTrack(track, queue: queueTracks, position: 0, autoPlay: true)
     }
@@ -587,6 +625,7 @@ final class RoomsStore {
                 snapshot?.playback.updatedAtMs = serverNowMs()
                 snapshot?.playback.status = "playing"
             }
+            noteCurrentPlaybackAnchor()
         }
     }
 
@@ -595,6 +634,7 @@ final class RoomsStore {
         send("seek", args: ["position": seconds])
         snapshot?.playback.position = seconds
         snapshot?.playback.updatedAtMs = serverNowMs()
+        noteCurrentPlaybackAnchor()
         playerRef?.syncPosition(seconds)
     }
 
@@ -628,6 +668,7 @@ final class RoomsStore {
         )
         snapshot = snap
         invalidateQueueCache()
+        noteCurrentPlaybackAnchor()
         if let track = queueTracks.first(where: { $0.serverID == pick }) {
             playerRef?.enterRoomMode()
             playerRef?.playRoomTrack(track, queue: queueTracks, position: 0, autoPlay: true)
@@ -650,6 +691,7 @@ final class RoomsStore {
                 }
                 if let raw = resp["playback"] as? [String: Any],
                    let playback = RoomJSON.decodePlayback(raw) {
+                    notePlaybackAnchor(playback, serverTimeMs: resp["serverTime"] as? Double)
                     self.applyPlayback(playback, force: false)
                 }
             } catch {
@@ -660,6 +702,7 @@ final class RoomsStore {
                     restored.updatedAtMs = serverNowMs()
                 }
                 self.snapshot?.playback = restored
+                noteCurrentPlaybackAnchor()
                 self.applyPlayback(restored, force: true)
                 self.lastError = error.localizedDescription
             }
@@ -1004,6 +1047,8 @@ final class RoomsStore {
         connectWatchdog = nil
         socket?.finish()
         socket = nil
+        // No live server authority anymore; normal speed.
+        playerRef?.applyRoomSyncTrim(0)
         socketStateChanged(.disconnected(reason: reason))
     }
 
@@ -1042,15 +1087,23 @@ final class RoomsStore {
         }
     }
 
-    /// Keeps AVPlayer within ~2.5 s of the authoritative transport position.
+    /// One reconcile tick per second: steer onto the server transport position.
+    /// Sub-seek mismatches are removed with a gentle rate trim — a corrective
+    /// seek re-opens and re-buffers the HTTP stream, which itself reintroduces
+    /// about the same delay, so seek-based correction of ~1 s drift could never
+    /// converge and only jittered the track. A real seek is reserved for gross
+    /// drift (>2 s) with a cooldown so it cannot chain against its own gap.
     private func reconcile() {
-        guard connection == .online, let player = playerRef, player.isRoomMode,
-              snapshot?.playback.status == "playing" else { return }
+        guard connection == .online, let player = playerRef, player.isRoomMode else { return }
         // While the buffer is starved the server clock still advances, so we
         // must not chase it with seeks; mark the pending resync and wait for
         // the stall to clear.
         if player.isStalling {
             resyncAfterStall = true
+            return
+        }
+        guard snapshot?.playback.status == "playing" else {
+            player.applyRoomSyncTrim(0)
             return
         }
         // One corrective seek the moment playback recovers, then resume normal
@@ -1061,49 +1114,28 @@ final class RoomsStore {
             if player.isPlaying { player.syncPosition(serverPos) }
             return
         }
-        // One-shot exact alignment after a join/reload, at the first tick where
-        // audio actually runs — during loading the pending seek owns the position.
-        if snapAfterStart {
-            if player.isPlaying, !player.isLoading { realignAfterJoin() }
-            return
-        }
         // Only while audio is actually playing locally: during loading, after a
         // failed load, or while paused, syncing the playhead would run the
         // progress timer forward with no sound behind it.
-        guard player.isPlaying, !player.isLoading else { return }
-        let drift = abs(serverPos - player.currentTime)
-        if drift > 2.5 {
-            player.syncPosition(serverPos)
-            driftStrikes = 0
-        } else if drift > 0.5 {
-            // Persistent sub-threshold drift (a rejoin leaves ~1 s) must converge
-            // too; a position frozen between ticks is buffering, not real drift,
-            // and seeks there would starve the stream again, so it resets the count.
-            let advancing = lastReconcilePos.map { player.currentTime > $0 + 0.5 } ?? true
-            driftStrikes = advancing ? driftStrikes + 1 : 0
-            if driftStrikes >= 5 {
-                driftStrikes = 0
-                player.syncPosition(serverPos)
-            }
-        } else {
-            driftStrikes = 0
+        guard player.isPlaying, !player.isLoading else {
+            player.applyRoomSyncTrim(0)
+            return
         }
-        lastReconcilePos = player.currentTime
-    }
-
-    /// One-shot exact alignment to the server playhead after joining or reloading
-    /// a playing room: the threshold-based correction never fires for the
-    /// sub-second mismatch a rejoin leaves behind, and it would stick until the
-    /// next transport mutation.
-    private func realignAfterJoin() {
-        guard let player = playerRef, player.isRoomMode,
-              snapshot?.playback.status == "playing",
-              player.isPlaying, !player.isLoading, !player.isStalling else { return }
-        snapAfterStart = false
-        driftStrikes = 0
-        let serverPos = livePosition
-        if abs(serverPos - player.currentTime) > 0.2 {
+        let drift = serverPos - player.currentTime
+        let cooled = lastCorrectionSeek.map { Date().timeIntervalSince($0) >= Self.seekCooldownSecs } ?? true
+        if abs(drift) > Self.syncSeekSecs, cooled {
+            // Gross mismatch: re-anchor with one seek, then let the cooldown and
+            // the trim absorb the gap the seek itself opens.
+            lastCorrectionSeek = Date()
+            player.applyRoomSyncTrim(0)
             player.syncPosition(serverPos)
+            return
+        }
+        if abs(drift) < Self.syncDeadbandSecs {
+            player.applyRoomSyncTrim(0)
+        } else {
+            let magnitude = min(max(abs(drift) * Self.syncTrimGain, Self.syncTrimMin), Self.syncTrimMax)
+            player.applyRoomSyncTrim(drift > 0 ? magnitude : -magnitude)
         }
     }
 
@@ -1115,16 +1147,14 @@ final class RoomsStore {
                 snapshot = room
                 invalidateQueueCache()
                 if let rev = message.queueRev { lastQueueRev = rev }
+                // Anchor before the projection: `applyPlayback` reads `livePosition`,
+                // which must run off the message, not the machine clock.
+                notePlaybackAnchor(room.playback, serverTimeMs: message.serverTimeMs)
                 applyPlayback(room.playback, force: true)
-                // The position above used a clock offset this fresh socket has
-                // not established yet. Ping immediately (instead of waiting for
-                // the 15 s cycle): the first pong realigns the playhead with the
-                // real offset — on an idle room this is the only correction.
+                // Kick the ping cycle immediately (instead of waiting for the 15 s
+                // loop) so the RTT estimate that feeds the anchor's transit term
+                // lands within one round trip of the join.
                 if room.playback.status == "playing" {
-                    resyncAfterPong = true
-                    snapAfterStart = true
-                    driftStrikes = 0
-                    lastReconcilePos = nil
                     let t = Int64(Date().timeIntervalSince1970 * 1000)
                     pendingPongs[t] = Date()
                     socket?.send(["type": "ping", "clientTime": t])
@@ -1142,6 +1172,7 @@ final class RoomsStore {
                 if let q = message.queueIDs { snap.queue = q }
                 snapshot = snap
                 invalidateQueueCache()
+                notePlaybackAnchor(pb, serverTimeMs: message.serverTimeMs)
                 applyPlayback(pb, force: false)
             }
             if let n = message.listeners { listeners = n }
@@ -1157,6 +1188,7 @@ final class RoomsStore {
             playerRef?.syncRoomQueue(queueTracks)
             pruneSelection()
             if let parsed = message.playback {
+                notePlaybackAnchor(parsed, serverTimeMs: message.serverTimeMs)
                 applyPlayback(parsed, force: false)
             }
         case .presence:
@@ -1170,15 +1202,10 @@ final class RoomsStore {
                 // Offset so that serverTime ≈ nowLocal + offset at the moment the
                 // pong landed; midpoint-corrected estimate of the one-way delay.
                 let offset = st / 1000 - (nowLocal - rtt / 2)
+                // The anchor only needs the RTT (half of it is the one-way transit);
+                // `clockOffset` stays for ticket diagnostics and the no-anchor fallback.
+                rttEwma = rttEwma == 0 ? rtt : rttEwma * 0.7 + rtt * 0.3
                 clockOffset = clockOffset == 0 ? offset : clockOffset * 0.7 + offset * 0.3
-                if resyncAfterPong {
-                    // First trustworthy pong on this socket: livePosition is now
-                    // computed with the real offset. Realign the player outright —
-                    // the mismatch introduced at join sits below the corrective-seek
-                    // threshold and would otherwise stick for the rest of the track.
-                    resyncAfterPong = false
-                    realignAfterJoin()
-                }
             }
         case .ack:
             break
@@ -1222,16 +1249,12 @@ final class RoomsStore {
             // The new item starts from a clean buffering slate.
             resyncAfterStall = false
             player.enterRoomMode()
-            // Aim at the live position (message position + transit), not the raw
-            // snapshot: the room advanced while the message was in flight.
+            // Aim at the live (anchored) position — the room advanced while the
+            // message was in flight. Whatever residue the ticket fetch and the
+            // first buffering add afterwards is steered away gaplessly by the
+            // rate trim in `reconcile`.
             let start = pb.status == "playing" ? livePosition : pb.position
             player.playRoomTrack(target, queue: queueTracks, position: start, autoPlay: pb.status == "playing")
-            if pb.status == "playing" {
-                // The seek above predates the ticket fetch and the first buffering;
-                // snap exactly once when the audio actually starts.
-                snapAfterStart = true
-                driftStrikes = 0
-            }
             return
         }
         if target == nil {
