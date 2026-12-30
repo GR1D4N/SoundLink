@@ -153,6 +153,10 @@ func sanitizeName(name string) string {
 	return name
 }
 
+// MaxNickRunes caps a chat display nick. Clients clamp the login field to the
+// same length so the server-side truncation never surprises anyone.
+const MaxNickRunes = 15
+
 // sanitizeNick trims/limits a display nick and removes control characters.
 func sanitizeNick(nick string) string {
 	nick = strings.Map(func(r rune) rune {
@@ -162,8 +166,8 @@ func sanitizeNick(nick string) string {
 		return r
 	}, strings.TrimSpace(nick))
 	nick = strings.Join(strings.Fields(nick), " ")
-	if runes := []rune(nick); len(runes) > 32 {
-		nick = string(runes[:32])
+	if runes := []rune(nick); len(runes) > MaxNickRunes {
+		nick = string(runes[:MaxNickRunes])
 	}
 	return nick
 }

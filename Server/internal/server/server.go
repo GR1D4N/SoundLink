@@ -709,6 +709,7 @@ func (s *Server) handleRoomAction(w http.ResponseWriter, r *http.Request) {
 	action := r.PathValue("action")
 	var args struct {
 		TrackID  string   `json:"trackID"`
+		TrackIDs []string `json:"trackIDs"`
 		Position *float64 `json:"position"`
 		Enabled  *bool    `json:"enabled"`
 	}
@@ -759,6 +760,17 @@ func (s *Server) handleRoomAction(w http.ResponseWriter, r *http.Request) {
 			errToHTTP(w, err)
 			return
 		}
+	case "removeTracks":
+		if len(args.TrackIDs) == 0 {
+			errToHTTP(w, fmt.Errorf("%w: trackIDs required", room.ErrBadRequest))
+			return
+		}
+		if err := rm.RemoveTracks(args.TrackIDs); err != nil {
+			errToHTTP(w, err)
+			return
+		}
+	case "clearQueue":
+		rm.ClearQueue()
 	case "repeat":
 		if args.Enabled == nil {
 			errToHTTP(w, fmt.Errorf("%w: enabled required", room.ErrBadRequest))

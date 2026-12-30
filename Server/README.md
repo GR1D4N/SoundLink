@@ -177,6 +177,8 @@ VK Музыки), проксирование аудиопотока, WebSocket-�
 | POST | `/api/v1/rooms/{id}/tracks/addURL` | ctl | `{url}` → **202 `{status:"accepted", state, queue}`**; сервер парсит источник в фоне (yt-dlp/probe/конфиг; при `SL_ALLOW_LOCAL_FILES=1` — ещё и путь на сервере), результат приходит всем слушателям по WebSocket (`queue`/`state`), ошибки — сообщением `error` с `code:"extract_failed"` |
 | POST | `/api/v1/rooms/{id}/tracks/add` | ctl | `{tracks:[Track]}` — готовые треки (клиентский конфиг/плейлист) → `{added, state, queue}`; локальные `sourceURL` принимаются при `SL_ALLOW_LOCAL_FILES=1` только от хоста |
 | DELETE | `/api/v1/rooms/{id}/tracks/{trackID}` | ctl | убрать трек из комнаты |
+| POST | `/api/v1/rooms/{id}/removeTracks` | ctl | `{trackIDs:[trackID...]}` — пакетное удаление выбранных треков (текущий — снимается с воспроизведения) |
+| POST | `/api/v1/rooms/{id}/clearQueue` | ctl | очистить очередь: все треки удаляются с сервера, транспорт останавливается |
 | POST | `/api/v1/rooms/{id}/queue/reorder` | ctl | `{queue:[trackID...]}` |
 | POST | `/api/v1/rooms/{id}/upload?title=&artist=&duration=` | host | тело = сырые байты аудио (`application/octet-stream`) → `{track}`; файл пишется потоком, лимиты — `SL_MAX_UPLOAD_MB`, `SL_UPLOAD_PER_HOUR`, квота `SL_MAX_ROOM_MEDIA_MB` (`source=Upload`) |
 | GET  | `/api/v1/rooms/{id}/ticket?trackID=` | любой токен | `{url, expiresIn, serverTime}` — подписанный билет на поток; `&fresh=1` сбрасывает закешированный CDN-URL (используется клиентом после `source_unavailable`) |
@@ -195,7 +197,7 @@ VK Музыки), проксирование аудиопотока, WebSocket-�
 | GET | `/api/v1/streams/{id}` | любой токен | `{stream, role, nick, users, serverTime}` |
 | DELETE | `/api/v1/streams/{id}` | host | завершить эфир и удалить комнату (+история чата, токены) |
 | POST | `/api/v1/streams/{id}/stop` | host | то же, что DELETE |
-| POST | `/api/v1/streams/{id}/login` | guest/host | `{nick}` → `{token, nick, role:"user"}`; занятый ник → `409 nick_taken`; больше `SL_LOGIN_PER_MINUTE` попыток в минуту на (стрим, IP) → `429 rate_limited`; достигнут `SL_MAX_STREAM_USERS` → `507 stream_full` |
+| POST | `/api/v1/streams/{id}/login` | guest/host | `{nick}` → `{token, nick, role:"user"}`; ник обрезается до 15 рун (`MaxNickRunes`, клиенты лимитируют поле на вводе); занятый ник → `409 nick_taken`; больше `SL_LOGIN_PER_MINUTE` попыток в минуту на (стрим, IP) → `429 rate_limited`; достигнут `SL_MAX_STREAM_USERS` → `507 stream_full` |
 | GET | `/api/v1/streams/{id}/chat` | любой токен | история чата `{messages:[...]}` |
 | POST | `/api/v1/streams/{id}/chat` | user/host | `{text}` → `201 {message}` (REST-резерв для чата); та же политика, что у WS: `400 chat_too_long` (>1000 рун или >4 КБ), `429 rate_limited` + `Retry-After` (с), `403 chat_muted` + `Retry-After` (мут после спама; запрос, на котором сработал кик, тоже отвечает `403`) |
 | DELETE | `/api/v1/streams/{id}/chat/{messageID}` | host | удалить сообщение из истории и у всех клиентов |
@@ -299,7 +301,7 @@ negative-cache. Текущий и следующий трек прогреваю
 {"type":"cmd","ref":"c-uuid","name":"addURL","args":{"url":"https://..."}}
 ```
 
-Имена `cmd` совпадают с REST-действиями (`play,pause,resume,seek,next,prev,repeat,addURL,addTracks,removeTrack,reorder`).
+Имена `cmd` совпадают с REST-действиями (`play,pause,resume,seek,next,prev,repeat,addURL,addTracks,removeTrack,removeTracks,clearQueue,reorder`).
 После применения команды отправитель получает `ack` с тем же `ref`, а всем
 участникам (включая отправителя) уходит `state` (или `queue`, если изменилась
 очередь) уже без `ref` — остальные обновляются тем же сообщением.

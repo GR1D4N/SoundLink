@@ -317,6 +317,58 @@ func TestRemoveTrackAdvances(t *testing.T) {
 	}
 }
 
+func TestRemoveTracksBulkAdvances(t *testing.T) {
+	r := testRoom(t)
+	r.AddTracks([]model.Track{{Title: "D", SourceURL: "https://example.com/d.mp3"}})
+	snap := r.Snapshot()
+	if len(snap.Queue) != 3 {
+		t.Fatalf("expected 3 queued tracks, got %d", len(snap.Queue))
+	}
+	_ = r.Play(snap.Queue[0], 0)
+	// Removing the current track plus one more advances onto a survivor.
+	ids := []string{snap.Queue[0], snap.Queue[2]}
+	if err := r.RemoveTracks(ids); err != nil {
+		t.Fatal(err)
+	}
+	after := r.Snapshot()
+	if len(after.Tracks) != 1 || len(after.Queue) != 1 {
+		t.Fatalf("bulk removal left %+v", after)
+	}
+	removed := map[string]bool{ids[0]: true, ids[1]: true}
+	for _, q := range after.Queue {
+		if removed[q] {
+			t.Fatalf("queue still contains removed track %s", q)
+		}
+	}
+	if removed[after.Playback.TrackID] {
+		t.Fatalf("playback still on a removed track: %s", after.Playback.TrackID)
+	}
+	if err := r.RemoveTracks([]string{"ffffffffffff"}); err != ErrTrackUnknown {
+		t.Fatalf("unknown ids must report ErrTrackUnknown, got %v", err)
+	}
+}
+
+func TestClearQueueStopsAndEmpties(t *testing.T) {
+	r := testRoom(t)
+	snap := r.Snapshot()
+	_ = r.Play(snap.Queue[0], 3)
+	rev0 := r.QueueRev()
+	r.ClearQueue()
+	after := r.Snapshot()
+	if len(after.Tracks) != 0 || len(after.Queue) != 0 {
+		t.Fatalf("clear queue left %+v", after)
+	}
+	pb := r.Playback()
+	if pb.Status != model.StatusStopped || pb.TrackID != "" {
+		t.Fatalf("playback not stopped: %+v", pb)
+	}
+	if r.QueueRev() <= rev0 {
+		t.Fatal("queue revision must advance on clear")
+	}
+	// Clearing an empty room is a no-op that must not panic.
+	r.ClearQueue()
+}
+
 func TestAddTracksDedup(t *testing.T) {
 	r := testRoom(t)
 	added := r.AddTracks([]model.Track{

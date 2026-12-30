@@ -538,6 +538,53 @@ func TestRemoveTrackAndReorder(t *testing.T) {
 	}
 }
 
+func TestBulkRemoveAndClearQueueActions(t *testing.T) {
+	e := newTestEnv(t)
+	id, host, _, _ := e.createRoom("Queue", true)
+	_, body := e.do("POST", "/api/v1/rooms/"+id+"/tracks/add", host, map[string]any{
+		"tracks": []model.Track{
+			{Title: "1", SourceURL: e.upstream.URL + "/1.mp3", IsDirect: true},
+			{Title: "2", SourceURL: e.upstream.URL + "/2.mp3", IsDirect: true},
+			{Title: "3", SourceURL: e.upstream.URL + "/3.mp3", IsDirect: true},
+		},
+	})
+	added := body["added"].([]any)
+	ids := make([]string, 0, 3)
+	for _, a := range added {
+		ids = append(ids, a.(map[string]any)["id"].(string))
+	}
+	e.do("POST", "/api/v1/rooms/"+id+"/play", host, map[string]any{"trackID": ids[0]})
+
+	// Bulk removal of two tracks, one of them the current one.
+	if resp, _ := e.do("POST", "/api/v1/rooms/"+id+"/removeTracks", host, map[string]any{"trackIDs": []string{ids[0], ids[2]}}); resp.StatusCode != 200 {
+		t.Fatalf("removeTracks: %d", resp.StatusCode)
+	}
+	_, roomBody := e.do("GET", "/api/v1/rooms/"+id, host, nil)
+	room := roomBody["room"].(map[string]any)
+	if len(room["queue"].([]any)) != 1 {
+		t.Fatalf("queue after bulk remove: %+v", room["queue"])
+	}
+	if pb := room["playback"].(map[string]any); pb["trackID"] == ids[0] || pb["trackID"] == ids[2] {
+		t.Fatalf("playback left on a removed track: %+v", pb)
+	}
+	if resp, _ := e.do("POST", "/api/v1/rooms/"+id+"/removeTracks", host, map[string]any{}); resp.StatusCode != 400 {
+		t.Fatalf("removeTracks without ids: %d", resp.StatusCode)
+	}
+
+	// clearQueue empties everything and stops the transport.
+	if resp, _ := e.do("POST", "/api/v1/rooms/"+id+"/clearQueue", host, map[string]any{}); resp.StatusCode != 200 {
+		t.Fatalf("clearQueue: %d", resp.StatusCode)
+	}
+	_, roomBody = e.do("GET", "/api/v1/rooms/"+id, host, nil)
+	room = roomBody["room"].(map[string]any)
+	if len(room["queue"].([]any)) != 0 || len(room["tracks"].([]any)) != 0 {
+		t.Fatalf("room not cleared: %+v", room)
+	}
+	if pb := room["playback"].(map[string]any); pb["status"] != "stopped" || (pb["trackID"] != nil && pb["trackID"] != "") {
+		t.Fatalf("playback after clear: %+v", pb)
+	}
+}
+
 func TestLocalFilesImportsConfigAndServesAudio(t *testing.T) {
 	e := newTestEnv(t)
 	dir := t.TempDir()

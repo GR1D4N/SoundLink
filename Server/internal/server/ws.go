@@ -362,6 +362,7 @@ func (c *client) readPump() {
 
 type cmdArgs struct {
 	TrackID  string        `json:"trackID"`
+	TrackIDs []string      `json:"trackIDs"`
 	Position *float64      `json:"position"`
 	Enabled  *bool         `json:"enabled"`
 	URL      string        `json:"url"`
@@ -484,6 +485,14 @@ func (c *client) execute(name string, args cmdArgs) error {
 		return nil
 	case "removeTrack":
 		return rm.RemoveTrack(args.TrackID)
+	case "removeTracks":
+		if len(args.TrackIDs) == 0 {
+			return fmt.Errorf("%w: trackIDs required", room.ErrBadRequest)
+		}
+		return rm.RemoveTracks(args.TrackIDs)
+	case "clearQueue":
+		rm.ClearQueue()
+		return nil
 	case "reorder":
 		return rm.ReorderQueue(args.Queue)
 	default:

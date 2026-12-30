@@ -1,4 +1,4 @@
 package server
 
 // Version is the server build identity (keep in sync with git tags).
-const Version = "1.1.1"
+const Version = "2.0"

@@ -637,6 +637,98 @@ func (r *Room) RemoveTrack(id string) error {
 	return nil
 }
 
+// RemoveTracks drops a batch of tracks from the room and queue in one step;
+// removing the current track advances the transport (same rules as
+// RemoveTrack). Unknown ids are ignored, and ErrTrackUnknown is returned only
+// when nothing matched at all.
+func (r *Room) RemoveTracks(ids []string) error {
+	set := make(map[string]struct{}, len(ids))
+	for _, id := range ids {
+		set[strings.ToLower(id)] = struct{}{}
+	}
+	if len(set) == 0 {
+		return ErrTrackUnknown
+	}
+	r.mu.Lock()
+	var tracks []model.Track
+	removed := 0
+	for _, t := range r.d.Room.Tracks {
+		if _, ok := set[t.ID]; ok {
+			removed++
+			continue
+		}
+		tracks = append(tracks, t)
+	}
+	if removed == 0 {
+		r.mu.Unlock()
+		return ErrTrackUnknown
+	}
+	var queue []string
+	for _, q := range r.d.Room.Queue {
+		if _, ok := set[q]; ok {
+			continue
+		}
+		queue = append(queue, q)
+	}
+	_, wasCurrent := set[r.d.Room.Playback.TrackID]
+	r.d.Room.Tracks = tracks
+	r.d.Room.Queue = queue
+	if order := r.d.Room.Playback.ShuffleOrder; len(order) > 0 {
+		kept := order[:0]
+		for _, q := range order {
+			if _, ok := set[q]; !ok {
+				kept = append(kept, q)
+			}
+		}
+		r.d.Room.Playback.ShuffleOrder = kept
+	}
+	for id := range set {
+		delete(r.d.Uploads, id)
+		delete(r.resolved, id)
+		delete(r.hls, id)
+	}
+	r.touchLocked()
+	r.d.Revision++
+	r.d.QueueRev++
+	if wasCurrent {
+		r.advanceLocked(true)
+	}
+	r.mu.Unlock()
+	if r.onQueue != nil {
+		r.onQueue()
+	}
+	if r.onState != nil {
+		r.onState()
+	}
+	return nil
+}
+
+// ClearQueue empties the room: every track and upload reference is dropped and
+// the transport stops (the repeat flag survives, like Stop).
+func (r *Room) ClearQueue() {
+	r.mu.Lock()
+	r.d.Room.Tracks = []model.Track{}
+	r.d.Room.Queue = []string{}
+	r.d.Uploads = map[string]string{}
+	r.resolved = map[string]*ResolvedStream{}
+	r.hls = map[string]struct{}{}
+	r.d.Room.Playback = model.Playback{
+		Status:    model.StatusStopped,
+		UpdatedAt: time.Now().UnixMilli(),
+		Repeat:    r.d.Room.Playback.Repeat,
+	}
+	r.touchLocked()
+	r.d.Revision++
+	r.d.QueueRev++
+	r.mu.Unlock()
+	if r.onQueue != nil {
+		r.onQueue()
+	}
+	if r.onState != nil {
+		r.onState()
+	}
+}
+
 // ReorderQueue replaces the queue with the provided track id order.
 func (r *Room) ReorderQueue(ids []string) error {
 	r.mu.Lock()

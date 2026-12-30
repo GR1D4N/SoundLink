@@ -15,6 +15,7 @@ import (
 
 	"soundlink/server/internal/config"
 	"soundlink/server/internal/model"
+	"soundlink/server/internal/stream"
 )
 
 func createStream(e *testEnv, name string) (id, host, guest, share string) {
@@ -649,5 +650,22 @@ func TestHLSDetectedByResolvedURL(t *testing.T) {
 	sresp.Body.Close()
 	if !bytes.Equal(got, segment) {
 		t.Fatalf("segment mismatch: %d bytes", len(got))
+	}
+}
+
+func TestStreamLoginNickIsCapped(t *testing.T) {
+	e := newTestEnv(t)
+	id, _, guest, _ := createStream(e, "Длинный ник")
+	long := strings.Repeat("ю", 25)
+	resp, body := e.do("POST", "/api/v1/streams/"+id+"/login", guest, map[string]any{"nick": long})
+	if resp.StatusCode != http.StatusOK {
+		t.Fatalf("login: %d %+v", resp.StatusCode, body)
+	}
+	claimed, _ := body["nick"].(string)
+	if n := len([]rune(claimed)); n != stream.MaxNickRunes {
+		t.Fatalf("nick not capped to %d runes: %q (%d)", stream.MaxNickRunes, claimed, n)
+	}
+	if !strings.HasPrefix(long, claimed) {
+		t.Fatalf("capped nick is not a prefix of the input: %q vs %q", claimed, long)
 	}
 }
