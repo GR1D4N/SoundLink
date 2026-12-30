@@ -191,7 +191,7 @@ Live-эфир дешевле VOD: 128 kbps × слушатели. На всяк�
 
 ```bash
 S=https://<ваш-адрес>
-curl -s $S/api/v1/info | jq          # product=soundlink-server, version=1.1.1, features
+curl -s $S/api/v1/info | jq          # product=soundlink-server, version=2.0, features
 curl -s $S/healthz | jq              # ok:true, checks.ytDlp — false там, где нет yt-dlp (Fly без апгрейда)
 bash Server/Scripts/smoke.sh         # локальный прогон с SL_ALLOW_PRIVATE_SOURCES=1
 ```
