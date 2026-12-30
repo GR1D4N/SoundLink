@@ -1104,6 +1104,29 @@ mod tests {
     }
 
     #[test]
+    fn deactivate_drops_room_connection() {
+        // Starting personal playback while in a room calls `deactivate`: the
+        // active-room bookkeeping must be fully gone so the socket task exits,
+        // the server drops the listener ("слушают" decreases) and in-flight
+        // messages from the old connection are rejected by the generation.
+        let room: SavedRoom = serde_json::from_str(
+            r#"{"id":"room-1","serverURL":"https://example","shareURL":"https://example/r/room-1#k"}"#,
+        )
+        .unwrap();
+        let mut rooms = RoomsState::default();
+        rooms.activate(&room);
+        rooms.connection = Connection::Online;
+        let generation_before = rooms.ws_generation;
+        rooms.deactivate();
+        assert!(rooms.active_id.is_none());
+        assert!(rooms.ws_tx.is_none());
+        assert_eq!(rooms.connection, Connection::Offline);
+        assert_eq!(rooms.listeners, 0);
+        assert!(rooms.snapshot.is_none());
+        assert_ne!(rooms.ws_generation, generation_before);
+    }
+
+    #[test]
     fn shuffle_avoids_current_first() {
         let queue: Vec<String> = (0..8).map(|i| i.to_string()).collect();
         for _ in 0..32 {

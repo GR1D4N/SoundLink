@@ -116,7 +116,13 @@ impl App {
     pub fn play_track(&mut self, track: Track, queue: Vec<Track>) {
         match self.playback.mode {
             PlaybackMode::Room => {
+                // Personal playback detaches the room entirely: the socket must
+                // close so the server stops counting this listener and the room
+                // can sleep. Leaving it open would keep the room ticking,
+                // prewarming tracks and lighting the sidebar indicator.
                 self.exit_room_mode();
+                self.rooms.deactivate();
+                self.open_room(None);
             }
             PlaybackMode::Live => {
                 self.exit_live_mode();
@@ -956,7 +962,12 @@ impl App {
     pub fn play_live_stream(&mut self, title: String, artist: String) {
         let was_live = self.playback.mode == PlaybackMode::Live;
         if self.playback.mode == PlaybackMode::Room {
+            // Starting a live broadcast detaches the room just like a personal
+            // track does: close the socket so the listener count drops and the
+            // room can sleep. Only the room view is left; the stream stays open.
             self.exit_room_mode();
+            self.rooms.deactivate();
+            self.selected_room = None;
         }
         self.playback.mode = PlaybackMode::Live;
         if !was_live {
