@@ -11,7 +11,6 @@ use crate::links::RoomLink;
 use crate::model::{RoomPlayback, RoomPublic, SavedRoom, Track};
 use crate::net::Net;
 use crate::rooms::{self, Connection, RoomsState};
-use crate::services::player::PlayerCommand;
 use crate::services::AppError;
 use crate::util::tracks_word;
 
@@ -261,8 +260,9 @@ impl App {
             self.rooms.connection = Connection::Offline;
             self.rooms.ws_tx = None;
             self.rooms.connect_watchdog = None;
-            // No server authority while offline: stop any active rate trim.
-            self.player.send(PlayerCommand::SyncTrim(0.0));
+            // No server authority while offline: drop the armed sync event.
+            self.rooms.pending_snap = false;
+            self.rooms.load_issued_at = None;
             if let Some(reason) = reason {
                 if !self.rooms.did_notify_unavailable {
                     self.rooms.did_notify_unavailable = true;
@@ -277,7 +277,8 @@ impl App {
         self.rooms.connect_watchdog = None;
         self.rooms.ws_tx = None;
         self.rooms.ws_generation = self.rooms.ws_generation.wrapping_add(1);
-        self.player.send(PlayerCommand::SyncTrim(0.0));
+        self.rooms.pending_snap = false;
+        self.rooms.load_issued_at = None;
         if !self.rooms.did_notify_unavailable {
             self.rooms.did_notify_unavailable = true;
             self.show_toast(reason, true);
@@ -348,12 +349,24 @@ impl App {
         }
     }
 
-    /// One reconcile tick per second: the server transport is the authority
-    /// (`live_position` off the broadcast snapshots), and the local audible
-    /// playhead is steered onto it. Sub-seek drift is removed with a gapless
-    /// rate trim, not with corrective seeks: a seek re-opens and re-buffers the
-    /// stream, which itself costs about a second of audible delay, so seek-based
-    /// correction of ~1 s never converged — it only jittered the track.
+    /// The live server position plus this client's measured startup latency:
+    /// aiming a load here makes the first audible frame land *on* the shared
+    /// playhead, not a full ticket-fetch-and-buffer pipeline behind it.
+    pub fn room_start_target(&self) -> f64 {
+        let lead = self.rooms.startup_ewma.clamp(0.0, 3.0);
+        self.rooms.live_position() + lead
+    }
+
+    /// Event-driven room sync. Alignment happens at load/reconnect/resume/track
+    /// switch (the callers arm `pending_snap`); this one-per-second tick only:
+    /// 1. measures the realized startup latency once audio is audible (refining
+    ///    `startup_ewma` so the *next* join aims closer), and fires at most one
+    ///    snap if the residual still exceeds `SYNC_SNAP_SECS`;
+    /// 2. rescues a true pipeline collapse (`SYNC_RESCUE_SECS`) with a cooled seek.
+    /// Between events it stays silent — a steady client plays at 1x and is
+    /// already aligned with every other client that anchored on the same server
+    /// snapshot, so no continuous trim (which starved the buffer and stuttered
+    /// the audio) and no periodic seeks. A newcomer never touches the others.
     fn room_reconcile(&mut self) {
         let room_active = self.rooms.connection == Connection::Online
             && self.playback.mode == PlaybackMode::Room
@@ -366,34 +379,46 @@ impl App {
             .map(|s| s.playback.status == "playing")
             .unwrap_or(false);
         if !room_active || !server_playing {
-            // Paused, reloading or out of room mode: nothing to steer, and a
-            // leftover trim must not keep dragging the local audio.
-            self.player.send(PlayerCommand::SyncTrim(0.0));
             return;
         }
+
+        if self.rooms.pending_snap {
+            // First audible tick after a room event: fold the realized startup
+            // latency into the estimate, then a single exact snap if needed.
+            self.rooms.pending_snap = false;
+            if let Some(issued) = self.rooms.load_issued_at.take() {
+                let latency = issued.elapsed().as_secs_f64();
+                if latency < 15.0 {
+                    self.rooms.startup_ewma = if self.rooms.startup_ewma == 0.0 {
+                        latency
+                    } else {
+                        self.rooms.startup_ewma * 0.5 + latency * 0.5
+                    };
+                }
+            }
+            let server_position = self.rooms.live_position();
+            if (server_position - self.player_snapshot.position).abs() > rooms::SYNC_SNAP_SECS {
+                self.rooms.load_issued_at = Some(Instant::now());
+                self.rooms.pending_snap = true;
+                self.sync_position(self.room_start_target());
+            }
+            return;
+        }
+
         let server_position = self.rooms.live_position();
         let drift = server_position - self.player_snapshot.position;
-        if drift.abs() > rooms::SYNC_SEEK_SECS
-            && self
-                .rooms
-                .last_correction_seek
-                .map_or(true, |at| at.elapsed() >= Duration::from_secs(5))
-        {
-            // Gross mismatch: re-anchor with a single seek, then let the cooldown
-            // plus trim absorb the gap that seek itself creates.
+        let cooled = self
+            .rooms
+            .last_correction_seek
+            .map_or(true, |at| at.elapsed() >= Duration::from_secs(5));
+        if drift.abs() > rooms::SYNC_RESCUE_SECS && cooled {
+            // Only a genuine collapse (stall, machine sleep) earns a seek; the
+            // cooldown plus the leading aim keep it from chaining gaps.
             self.rooms.last_correction_seek = Some(Instant::now());
-            self.player.send(PlayerCommand::SyncTrim(0.0));
-            self.sync_position(server_position);
-            return;
+            self.rooms.load_issued_at = Some(Instant::now());
+            self.rooms.pending_snap = true;
+            self.sync_position(self.room_start_target());
         }
-        let fraction = if drift.abs() < rooms::SYNC_DEADBAND_SECS {
-            0.0
-        } else {
-            drift.signum()
-                * (drift.abs() * rooms::SYNC_TRIM_GAIN)
-                    .clamp(rooms::SYNC_TRIM_MIN, rooms::SYNC_TRIM_MAX)
-        };
-        self.player.send(PlayerCommand::SyncTrim(fraction as f32));
     }
 
     fn room_send_raw(&mut self, value: Value) {
@@ -732,6 +757,8 @@ impl App {
             snapshot.playback.updated_at_ms = chrono::Utc::now().timestamp_millis();
         }
         self.rooms.note_current_playback_anchor();
+        self.rooms.load_issued_at = Some(Instant::now());
+        self.rooms.pending_snap = true;
         self.sync_position(seconds);
     }
 
@@ -1203,12 +1230,11 @@ impl App {
             if self.playback.current.as_ref().map(|t| t.id) != Some(target.id) {
                 self.enter_room_mode();
                 let queue = self.rooms.queue_tracks();
-                // Start at the live position (the anchor folds in the transit since
-                // the server stamped the snapshot), not the raw message position:
-                // the room has advanced while the message travelled. Whatever
-                // residue the ticket fetch and priming add afterwards is steered
-                // away gaplessly by the rate trim in `room_reconcile`.
-                let position = self.rooms.live_position();
+                // Start at the live position plus the measured startup lead (the
+                // anchor folds in the transit since the server stamped the
+                // snapshot): the first audible frame should land on the shared
+                // playhead; `room_reconcile` verifies once and snaps if needed.
+                let position = self.room_start_target();
                 self.play_room_track(target, queue, position, playback.status == "playing", false);
                 return;
             }
@@ -1232,18 +1258,25 @@ impl App {
                     return;
                 }
                 if !self.playback.playing {
-                    if (self.player_snapshot.position - server_position).abs()
-                        > rooms::SYNC_SEEK_SECS
-                    {
-                        self.rooms.last_correction_seek = Some(Instant::now());
-                        self.sync_position(server_position);
-                    }
+                    // Resume is a sync event: aim at the live position with the
+                    // startup lead, then arm the one-shot verify/snap.
+                    self.rooms.load_issued_at = Some(Instant::now());
+                    self.rooms.pending_snap = true;
+                    self.sync_position(self.room_start_target());
                     self.resume_from_room();
                 } else if (self.player_snapshot.position - server_position).abs()
-                    > rooms::SYNC_SEEK_SECS
+                    > rooms::SYNC_RESCUE_SECS
+                    && self
+                        .rooms
+                        .last_correction_seek
+                        .map_or(true, |at| at.elapsed() >= Duration::from_secs(5))
                 {
+                    // Same-track echo while playing: only a gross mismatch earns
+                    // a seek; anything smaller is the normal pipeline depth.
                     self.rooms.last_correction_seek = Some(Instant::now());
-                    self.sync_position(server_position);
+                    self.rooms.load_issued_at = Some(Instant::now());
+                    self.rooms.pending_snap = true;
+                    self.sync_position(self.room_start_target());
                 }
             }
             "stopped" => {

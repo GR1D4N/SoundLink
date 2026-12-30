@@ -104,15 +104,21 @@ final class RoomsStore {
     /// tick after the stall clears performs exactly one resync to the live
     /// server position.
     @ObservationIgnored private var resyncAfterStall = false
-    /// Timestamp of the last gapful corrective seek, for the cooldown that stops
-    /// seeks from chaining against the re-buffering gaps they themselves create.
+    /// Measured time from issuing a room load/seek to the first audible frame
+    /// (ticket fetch, stream open, priming). Start targets lead the live position
+    /// by this much so the first audible sample lands on the shared playhead.
+    @ObservationIgnored private var startupEwma: Double = 0
+    /// Armed on every room load/resume/seek; the first audible tick folds the
+    /// realized latency into `startupEwma` and fires at most one snap. Never
+    /// periodic — between events the client plays at face speed and stays quiet.
+    @ObservationIgnored private var pendingSnap = false
+    @ObservationIgnored private var loadIssuedAt: Date?
+    /// Timestamp of the last gapful corrective seek, for the rescue cooldown.
     @ObservationIgnored private var lastCorrectionSeek: Date?
-    /// Sync steering bands, mirroring the Windows client.
-    private static let syncDeadbandSecs: Double = 0.12
-    private static let syncSeekSecs: Double = 2.0
-    private static let syncTrimGain: Double = 0.12
-    private static let syncTrimMin: Double = 0.02
-    private static let syncTrimMax: Double = 0.12
+    /// Sync bands, mirroring the Windows client: residual mismatch tolerated
+    /// after a sync event, and the drift worth a rescue seek's gap.
+    private static let syncSnapSecs: Double = 0.6
+    private static let syncRescueSecs: Double = 5.0
     private static let seekCooldownSecs: TimeInterval = 5
 
     private let roomsURL: URL
@@ -323,6 +329,8 @@ final class RoomsStore {
         lastCorrectionSeek = nil
         anchorPosition = nil
         anchorAt = nil
+        pendingSnap = false
+        loadIssuedAt = nil
         connectSocket()
         startBackgroundTimers()
     }
@@ -352,7 +360,8 @@ final class RoomsStore {
         lastCorrectionSeek = nil
         anchorPosition = nil
         anchorAt = nil
-        playerRef?.applyRoomSyncTrim(0)
+        pendingSnap = false
+        loadIssuedAt = nil
         pingTask?.cancel()
         reconcileTask?.cancel()
         playerRef?.exitRoomMode()
@@ -601,6 +610,10 @@ final class RoomsStore {
         noteCurrentPlaybackAnchor()
         playerRef?.enterRoomMode()
         playerRef?.playRoomTrack(track, queue: queueTracks, position: 0, autoPlay: true)
+        // Track starts are a sync event too: sample the startup latency, and the
+        // one-shot snap catches a bad first estimate.
+        loadIssuedAt = Date()
+        pendingSnap = true
     }
 
     func togglePlayPause() {
@@ -636,6 +649,8 @@ final class RoomsStore {
         snapshot?.playback.updatedAtMs = serverNowMs()
         noteCurrentPlaybackAnchor()
         playerRef?.syncPosition(seconds)
+        loadIssuedAt = Date()
+        pendingSnap = true
     }
 
     func next() { send("next", args: [:]) }
@@ -672,6 +687,8 @@ final class RoomsStore {
         if let track = queueTracks.first(where: { $0.serverID == pick }) {
             playerRef?.enterRoomMode()
             playerRef?.playRoomTrack(track, queue: queueTracks, position: 0, autoPlay: true)
+            loadIssuedAt = Date()
+            pendingSnap = true
         }
 
         Task { [weak self] in
@@ -1047,8 +1064,9 @@ final class RoomsStore {
         connectWatchdog = nil
         socket?.finish()
         socket = nil
-        // No live server authority anymore; normal speed.
-        playerRef?.applyRoomSyncTrim(0)
+        // No live server authority anymore: drop the armed sync event.
+        pendingSnap = false
+        loadIssuedAt = nil
         socketStateChanged(.disconnected(reason: reason))
     }
 
@@ -1087,12 +1105,22 @@ final class RoomsStore {
         }
     }
 
-    /// One reconcile tick per second: steer onto the server transport position.
-    /// Sub-seek mismatches are removed with a gentle rate trim — a corrective
-    /// seek re-opens and re-buffers the HTTP stream, which itself reintroduces
-    /// about the same delay, so seek-based correction of ~1 s drift could never
-    /// converge and only jittered the track. A real seek is reserved for gross
-    /// drift (>2 s) with a cooldown so it cannot chain against its own gap.
+    /// The live server position plus the measured startup lead: aiming a load
+    /// here makes the first audible frame land *on* the shared playhead, not a
+    /// ticket-fetch-and-buffer pipeline behind it.
+    var roomStartTarget: Double {
+        livePosition + min(max(startupEwma, 0), 3)
+    }
+
+    /// Event-driven room sync. Alignment happens at join/reconnect/resume/track
+    /// switch (the callers arm `pendingSnap`); this one-per-second tick only
+    /// measures the realized startup latency on the first audible tick (refining
+    /// `startupEwma` for the next join) and fires at most one snap if the
+    /// residual still exceeds `syncSnapSecs`, plus a cooled rescue for a true
+    /// pipeline collapse. Between events it is silent: a steady client plays at
+    /// 1x, already aligned with everyone anchored on the same server snapshot,
+    /// so there is no continuous trim (which starved the buffer and stuttered
+    /// the audio) and no periodic seeks. A newcomer never disturbs the room.
     private func reconcile() {
         guard connection == .online, let player = playerRef, player.isRoomMode else { return }
         // While the buffer is starved the server clock still advances, so we
@@ -1102,12 +1130,8 @@ final class RoomsStore {
             resyncAfterStall = true
             return
         }
-        guard snapshot?.playback.status == "playing" else {
-            player.applyRoomSyncTrim(0)
-            return
-        }
-        // One corrective seek the moment playback recovers, then resume normal
-        // drift checks. A load in flight owns the position, so leave it alone.
+        guard snapshot?.playback.status == "playing" else { return }
+        // One corrective seek the moment playback recovers from a stall.
         let serverPos = livePosition
         if resyncAfterStall {
             resyncAfterStall = false
@@ -1117,25 +1141,31 @@ final class RoomsStore {
         // Only while audio is actually playing locally: during loading, after a
         // failed load, or while paused, syncing the playhead would run the
         // progress timer forward with no sound behind it.
-        guard player.isPlaying, !player.isLoading else {
-            player.applyRoomSyncTrim(0)
+        guard player.isPlaying, !player.isLoading else { return }
+        if pendingSnap {
+            pendingSnap = false
+            if let issued = loadIssuedAt {
+                let latency = Date().timeIntervalSince(issued)
+                if latency < 15 {
+                    startupEwma = startupEwma == 0 ? latency : startupEwma * 0.5 + latency * 0.5
+                }
+                loadIssuedAt = nil
+            }
+            if abs(serverPos - player.currentTime) > Self.syncSnapSecs {
+                loadIssuedAt = Date()
+                pendingSnap = true
+                player.syncPosition(roomStartTarget)
+            }
             return
         }
         let drift = serverPos - player.currentTime
         let cooled = lastCorrectionSeek.map { Date().timeIntervalSince($0) >= Self.seekCooldownSecs } ?? true
-        if abs(drift) > Self.syncSeekSecs, cooled {
-            // Gross mismatch: re-anchor with one seek, then let the cooldown and
-            // the trim absorb the gap the seek itself opens.
+        if abs(drift) > Self.syncRescueSecs, cooled {
+            // Only a genuine collapse (long stall, machine sleep) earns a seek.
             lastCorrectionSeek = Date()
-            player.applyRoomSyncTrim(0)
-            player.syncPosition(serverPos)
-            return
-        }
-        if abs(drift) < Self.syncDeadbandSecs {
-            player.applyRoomSyncTrim(0)
-        } else {
-            let magnitude = min(max(abs(drift) * Self.syncTrimGain, Self.syncTrimMin), Self.syncTrimMax)
-            player.applyRoomSyncTrim(drift > 0 ? magnitude : -magnitude)
+            loadIssuedAt = Date()
+            pendingSnap = true
+            player.syncPosition(roomStartTarget)
         }
     }
 
@@ -1249,12 +1279,15 @@ final class RoomsStore {
             // The new item starts from a clean buffering slate.
             resyncAfterStall = false
             player.enterRoomMode()
-            // Aim at the live (anchored) position — the room advanced while the
-            // message was in flight. Whatever residue the ticket fetch and the
-            // first buffering add afterwards is steered away gaplessly by the
-            // rate trim in `reconcile`.
-            let start = pb.status == "playing" ? livePosition : pb.position
+            // Aim at the live position plus the measured startup lead so the
+            // first audible frame lands on the shared playhead; the one-shot
+            // snap in `reconcile` verifies and corrects the residual.
+            let start = pb.status == "playing" ? roomStartTarget : pb.position
             player.playRoomTrack(target, queue: queueTracks, position: start, autoPlay: pb.status == "playing")
+            if pb.status == "playing" {
+                loadIssuedAt = Date()
+                pendingSnap = true
+            }
             return
         }
         if target == nil {
@@ -1276,10 +1309,22 @@ final class RoomsStore {
             // A load/retry is already in flight: do not restart it from zero.
             if player.isLoading { return }
             if !player.isPlaying {
-                if !deferSeeks, abs(player.currentTime - serverPos) > 2.5 { player.syncPosition(serverPos) }
+                // Resume is a sync event: aim, arm, play.
+                if !deferSeeks {
+                    loadIssuedAt = Date()
+                    pendingSnap = true
+                    player.syncPosition(roomStartTarget)
+                }
                 player.resumeFromRoom()
-            } else if abs(player.currentTime - serverPos) > 2.5 {
-                if !deferSeeks { player.syncPosition(serverPos) }
+            } else if abs(player.currentTime - serverPos) > Self.syncRescueSecs,
+                      lastCorrectionSeek.map({ Date().timeIntervalSince($0) >= Self.seekCooldownSecs }) ?? true {
+                // Same-track echo while playing: only a gross mismatch earns a seek.
+                if !deferSeeks {
+                    lastCorrectionSeek = Date()
+                    loadIssuedAt = Date()
+                    pendingSnap = true
+                    player.syncPosition(roomStartTarget)
+                }
             }
         case "stopped":
             if player.isPlaying { player.pauseFromRoom() }

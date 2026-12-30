@@ -86,19 +86,16 @@ impl RoomOutbox {
 /// not teleport because of it (the next state message reconciles the position).
 pub const MAX_ANCHOR_LAG_SECS: f64 = 30.0;
 
-/// Below this drift the local playhead counts as aligned (seconds).
-pub const SYNC_DEADBAND_SECS: f64 = 0.12;
-/// Drift above this is worth one gapful hard re-seek: rate trimming it away
-/// would take too long. Seeks are additionally cooled down because the
-/// re-buffering gap they create is itself a source of drift.
-pub const SYNC_SEEK_SECS: f64 = 2.0;
-/// Rate-trim fraction (frames dropped/re-emitted per frame played) applied to
-/// converge sub-seek drift gaplessly: `min ≤ |trim| ≤ max`, proportional to the
-/// drift with gain `SYNC_TRIM_GAIN` — a time constant of ~8 s, far below the
-/// threshold where a tempo bend reads as a glitch, and with no audible holes.
-pub const SYNC_TRIM_GAIN: f64 = 0.12;
-pub const SYNC_TRIM_MIN: f64 = 0.02;
-pub const SYNC_TRIM_MAX: f64 = 0.12;
+/// Residual mismatch tolerated after a sync event (join/reconnect/resume/track
+/// switch): below it the client stays quiet. The audible position structurally
+/// trails the server transport by each client's pipeline depth (ticket fetch,
+/// stream open, jitter buffer), so continuously chasing zero error only
+/// starves the buffer — steady clients stay mutually aligned because every
+/// event aims them at the same server snapshot.
+pub const SYNC_SNAP_SECS: f64 = 0.6;
+/// Drift beyond this means the pipeline really fell behind (long stall, sleep,
+/// clock sleep on the server) and one rescue re-seek is worth its gap.
+pub const SYNC_RESCUE_SECS: f64 = 5.0;
 
 pub struct RoomsState {
     pub saved: Vec<SavedRoom>,
@@ -145,14 +142,26 @@ pub struct RoomsState {
     /// Server wall clock (`Utc::now` + `clock_offset`) at `anchor_local`. Kept for
     /// diagnostics and clock reconciliation only.
     pub anchor_server_ms: i64,
-    /// Smoothed WebSocket RTT in seconds (EWMA over pings/pongs). Its half — the
+    /// Smoothed WS round-trip in seconds (EWMA over pings/pongs). Its half — the
     /// one-way transit — is folded into the playhead anchor: the server snapshot
     /// is live at generation, so by the time the message lands the room has
     /// advanced by roughly this much. No wall clock participates in the anchor,
     /// so a machine-to-server skew cannot leak into the playhead.
     pub rtt_ewma: f64,
-    /// Last gapful hard correction seek, for the cooldown that stops seeks from
-    /// chaining against the re-buffering gaps they themselves create.
+    /// Measured time from issuing a room load/seek to the first audible frame
+    /// (ticket fetch, stream open, priming), EWMA. Start targets lead the live
+    /// position by this much, so the newcomer's first sample lands *on* the
+    /// shared playhead instead of a pipeline-length behind it.
+    pub startup_ewma: f64,
+    /// Set when a room load or room resume was issued; the first audible tick
+    /// measures the startup latency (refining `startup_ewma`) and, if the
+    /// residual mismatch still exceeds `SYNC_SNAP_SECS`, fires exactly one
+    /// snap. Never periodic: quiet between events is the contract.
+    pub pending_snap: bool,
+    /// When the current room load/seek was issued, for the latency measurement.
+    pub load_issued_at: Option<Instant>,
+    /// Last gapful corrective seek, for the cooldown that stops the rescue from
+    /// chaining against the re-buffering gap it itself creates.
     pub last_correction_seek: Option<Instant>,
     queue_cache_dirty: bool,
     queue_cache: Vec<Track>,
@@ -200,6 +209,9 @@ impl RoomsState {
             anchor_server_ms: 0,
             rtt_ewma: 0.0,
             last_correction_seek: None,
+            startup_ewma: 0.0,
+            pending_snap: false,
+            load_issued_at: None,
             queue_cache_dirty: true,
             queue_cache: Vec::new(),
         };
@@ -472,6 +484,8 @@ impl RoomsState {
         self.anchor_position = 0.0;
         self.anchor_server_ms = 0;
         self.last_correction_seek = None;
+        self.pending_snap = false;
+        self.load_issued_at = None;
         self.clear_selection();
         self.reset_retry();
         self.connection = Connection::Offline;
@@ -493,6 +507,8 @@ impl RoomsState {
         self.anchor_position = 0.0;
         self.anchor_server_ms = 0;
         self.last_correction_seek = None;
+        self.pending_snap = false;
+        self.load_issued_at = None;
         self.ws_tx = None;
         self.ws_generation = self.ws_generation.wrapping_add(1);
         self.reset_retry();

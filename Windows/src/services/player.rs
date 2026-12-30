@@ -75,8 +75,6 @@ pub enum PlayerCommand {
     Pause,
     Stop,
     Seek(f64),
-    /// Signed rate-trim fraction for room resync, clamped by the consumer.
-    SyncTrim(f32),
 }
 
 struct Shared {
@@ -91,12 +89,6 @@ struct Shared {
     /// stream died): decoding must not buffer samples into a dead ring.
     has_output: AtomicBool,
     volume: AtomicU32,
-    /// Room resync trim as a signed fraction of output frames: `> 0` drops
-    /// consumed frames (local audio lags the server), `< 0` re-emits the last
-    /// frame (local leads). Gapless by design — corrective seeks re-open the
-    /// HTTP stream and re-buffer, which pushed the audible playhead *further*
-    /// behind and made sub-second corrections jitter forever.
-    sync_trim: AtomicU32,
     generation: AtomicU64,
     position: Mutex<PlayerSnapshot>,
     /// P5: event-driven wake for the decode worker's buffer waits (replaces
@@ -161,7 +153,6 @@ impl PlayerHandle {
             pause_requested: AtomicBool::new(false),
             has_output: AtomicBool::new(false),
             volume: AtomicU32::new(initial_volume.clamp(0.0, 1.0).to_bits()),
-            sync_trim: AtomicU32::new(0.0f32.to_bits()),
             generation: AtomicU64::new(0),
             position: Mutex::new(PlayerSnapshot::default()),
             wake_ready: Mutex::new(false),
@@ -268,9 +259,8 @@ fn player_thread(mut rx: mpsc::UnboundedReceiver<PlayerCommand>, shared: Arc<Sha
                 shared.stop.store(false, Ordering::SeqCst);
                 shared.playing.store(false, Ordering::SeqCst);
                 shared.pause_requested.store(false, Ordering::SeqCst);
-                // A fresh item owns its position; any leftover room trim from the
-                // previous one must not bias the new stream.
-                shared.sync_trim.store(0.0f32.to_bits(), Ordering::Relaxed);
+                // A fresh item owns its position; the room sync loop restarts
+                // from `pending_snap` once audio is audible again.
                 // P5: wake superseded workers immediately (they return at the
                 // next `superseded` check without waiting out a poll tick).
                 shared.wake();
@@ -319,11 +309,6 @@ fn player_thread(mut rx: mpsc::UnboundedReceiver<PlayerCommand>, shared: Arc<Sha
                     set_playing(&shared, true);
                 }
             }
-            PlayerCommand::SyncTrim(fraction) => {
-                shared
-                    .sync_trim
-                    .store(fraction.clamp(-0.15, 0.15).to_bits(), Ordering::Relaxed);
-            }
             PlayerCommand::Pause => {
                 shared.pause_requested.store(true, Ordering::SeqCst);
                 set_playing(&shared, false);
@@ -333,7 +318,6 @@ fn player_thread(mut rx: mpsc::UnboundedReceiver<PlayerCommand>, shared: Arc<Sha
                 shared.running.store(false, Ordering::SeqCst);
                 shared.playing.store(false, Ordering::SeqCst);
                 shared.pause_requested.store(false, Ordering::SeqCst);
-                shared.sync_trim.store(0.0f32.to_bits(), Ordering::Relaxed);
                 ring.lock().clear();
                 // P5: release any worker parked on a full ring; it observes
                 // `stop` and exits immediately instead of at the next poll.
@@ -419,12 +403,6 @@ where
     T: cpal::SizedSample + cpal::FromSample<f32>,
 {
     let channels = config.channels as usize;
-    let floor_samples = (config.sample_rate.0 as usize / 4) * channels.max(1);
-    // Trim state lives in the callback: a fractional accumulator decides how
-    // many whole frames to drop or re-emit per period, so even a 2 % trim
-    // applies smoothly at period granularity.
-    let mut trim_acc = 0f32;
-    let mut last_frame: Vec<f32> = vec![0.0; channels];
     device
         .build_output_stream(
             config,
@@ -437,56 +415,13 @@ where
                     }
                     return;
                 }
-                let trim = f32::from_bits(shared.sync_trim.load(Ordering::Relaxed));
-                let frames = data.len() / channels.max(1);
-                trim_acc += trim * frames as f32;
-                let mut drop_frames = 0usize;
-                let mut repeat_frames = 0usize;
-                if trim_acc >= 1.0 {
-                    drop_frames = trim_acc as usize;
-                    trim_acc -= drop_frames as f32;
-                } else if trim_acc <= -1.0 {
-                    repeat_frames = (-trim_acc) as usize;
-                    trim_acc += repeat_frames as f32;
-                }
                 let mut buffer = ring.lock();
                 let had_samples = !buffer.is_empty();
-                if drop_frames > 0 {
-                    // Skipping consumed frames moves the audible playhead forward
-                    // without a gap; `position - queued` tracks it immediately.
-                    // Never drain below a quarter-second of buffer: catch-up must
-                    // not starve the output on a slow link.
-                    let skippable = buffer
-                        .len()
-                        .saturating_sub(floor_samples)
-                        .min(drop_frames * channels.max(1));
-                    for _ in 0..skippable / channels.max(1) {
-                        for _ in 0..channels {
-                            buffer.pop_front();
-                        }
+                for frame in data.chunks_mut(channels) {
+                    for sample in frame.iter_mut() {
+                        let value = buffer.pop_front().unwrap_or(0.0) * volume;
+                        *sample = T::from_sample(value);
                     }
-                }
-                let mut index = 0usize;
-                if repeat_frames > 0 {
-                    for _ in 0..repeat_frames.min(frames) {
-                        for channel in 0..channels {
-                            if index >= data.len() {
-                                break;
-                            }
-                            data[index] = T::from_sample(last_frame[channel] * volume);
-                            index += 1;
-                        }
-                    }
-                }
-                while index + channels <= data.len() {
-                    for channel in 0..channels {
-                        let value = buffer.pop_front().unwrap_or(0.0);
-                        if let Some(slot) = last_frame.get_mut(channel) {
-                            *slot = value;
-                        }
-                        data[index + channel] = T::from_sample(value * volume);
-                    }
-                    index += channels;
                 }
                 drop(buffer);
                 if had_samples {
@@ -686,9 +621,6 @@ fn decode_inner(
                         }
                         queue.clear();
                         drop(queue);
-                        // The seek owns the position until the next reconcile tick:
-                        // trim must not fight the re-buffering gap.
-                        shared.sync_trim.store(0.0f32.to_bits(), Ordering::Relaxed);
                         resampler = Resampler::new(out_channels as usize);
                         base_position = target;
                         decoded_frames = 0;
