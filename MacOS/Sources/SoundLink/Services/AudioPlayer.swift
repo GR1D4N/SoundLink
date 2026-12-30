@@ -163,9 +163,9 @@ final class AudioPlayer {
     // MARK: - Public controls
 
     func play(track: Track, queue: [Track]) {
-        // Starting a library track detaches the room projection (the room
-        // itself stays joined in the sidebar; its clock freezes server-side)
-        // and stops live-stream listening.
+        // Starting a library track detaches the room projection and leaves the
+        // room entirely: the socket closes, the server drops this listener and
+        // the room sleeps once it is empty. Live listening stops the same way.
         switch mode {
         case .room:
             exitRoomMode()
