@@ -109,15 +109,14 @@ final class RoomsStore {
     /// by this much so the first audible sample lands on the shared playhead.
     @ObservationIgnored private var startupEwma: Double = 0
     /// Armed on every room load/resume/seek; the first audible tick folds the
-    /// realized latency into `startupEwma` and fires at most one snap. Never
-    /// periodic — between events the client plays at face speed and stays quiet.
+    /// realized startup latency into `startupEwma` so the next event aims
+    /// closer. Measurement only — it never fires an extra seek (that re-open
+    /// freeze is the stutter). Between events the client plays at 1x, quiet.
     @ObservationIgnored private var pendingSnap = false
     @ObservationIgnored private var loadIssuedAt: Date?
     /// Timestamp of the last gapful corrective seek, for the rescue cooldown.
     @ObservationIgnored private var lastCorrectionSeek: Date?
-    /// Sync bands, mirroring the Windows client: residual mismatch tolerated
-    /// after a sync event, and the drift worth a rescue seek's gap.
-    private static let syncSnapSecs: Double = 0.6
+    /// Sync bands, mirroring the Windows client.
     private static let syncRescueSecs: Double = 5.0
     private static let seekCooldownSecs: TimeInterval = 5
 
@@ -314,6 +313,13 @@ final class RoomsStore {
     /// Opens the room and starts realtime sync. `join` flag: room was created
     /// elsewhere and has no host token here.
     func activate(_ room: SavedRoom) {
+        // Reconnecting to the same room (the "leave -> rejoin" case) keeps the
+        // ticket cache: tickets live ~15 min, so the current track's stream is
+        // already resolved and the rejoin skips a full ticket round-trip — the
+        // main remaining source of rejoin lag. Only a genuine room switch clears.
+        if activeRoomID != room.id {
+            tickets.removeAll()
+        }
         activeRoomID = room.id
         snapshot = nil
         invalidateQueueCache()
@@ -321,7 +327,6 @@ final class RoomsStore {
         role = room.hostToken != nil ? "host" : "guest"
         lastError = nil
         didNotifyUnavailable = false
-        tickets.removeAll()
         freshTicketRequests.removeAll()
         clearSelection()
         resetConnectionRetry()
@@ -610,8 +615,8 @@ final class RoomsStore {
         noteCurrentPlaybackAnchor()
         playerRef?.enterRoomMode()
         playerRef?.playRoomTrack(track, queue: queueTracks, position: 0, autoPlay: true)
-        // Track starts are a sync event too: sample the startup latency, and the
-        // one-shot snap catches a bad first estimate.
+        prewarmNextTicket()
+        // A track start is a sync event: sample the realized startup latency.
         loadIssuedAt = Date()
         pendingSnap = true
     }
@@ -687,6 +692,7 @@ final class RoomsStore {
         if let track = queueTracks.first(where: { $0.serverID == pick }) {
             playerRef?.enterRoomMode()
             playerRef?.playRoomTrack(track, queue: queueTracks, position: 0, autoPlay: true)
+            prewarmNextTicket()
             loadIssuedAt = Date()
             pendingSnap = true
         }
@@ -935,6 +941,18 @@ final class RoomsStore {
         return absolute
     }
 
+    /// Pre-fetches the ticket of the track that follows the current one in the
+    /// effective play order, so a track switch opens the stream right away
+    /// instead of first waiting a ticket round-trip — the perceived "hang" on
+    /// switching. Fire-and-forget; failures just leave the lazy path.
+    private func prewarmNextTicket() {
+        guard let snap = snapshot, let current = snap.playback.trackID else { return }
+        let order = snap.playback.shuffleOrder.isEmpty ? snap.queue : snap.playback.shuffleOrder
+        guard let idx = order.firstIndex(of: current), idx + 1 < order.count else { return }
+        guard let next = snap.tracks.first(where: { $0.serverID == order[idx + 1] }) else { return }
+        Task { [weak self] in _ = try? await self?.streamURL(for: next) }
+    }
+
     // MARK: - Realtime socket
 
     private func connectSocket() {
@@ -1113,14 +1131,15 @@ final class RoomsStore {
     }
 
     /// Event-driven room sync. Alignment happens at join/reconnect/resume/track
-    /// switch (the callers arm `pendingSnap`); this one-per-second tick only
-    /// measures the realized startup latency on the first audible tick (refining
-    /// `startupEwma` for the next join) and fires at most one snap if the
-    /// residual still exceeds `syncSnapSecs`, plus a cooled rescue for a true
-    /// pipeline collapse. Between events it is silent: a steady client plays at
-    /// 1x, already aligned with everyone anchored on the same server snapshot,
-    /// so there is no continuous trim (which starved the buffer and stuttered
-    /// the audio) and no periodic seeks. A newcomer never disturbs the room.
+    /// switch (the callers aim the load at `roomStartTarget` once); this
+    /// one-per-second tick only measures the realized startup latency on the
+    /// first audible tick (refining `startupEwma` so the next join aims closer)
+    /// and rescues a true pipeline collapse with a cooled seek. It never issues
+    /// a routine snap: a corrective seek re-opens the stream and that freeze is
+    /// the stutter users reported. Between events it is silent — a steady client
+    /// plays at 1x, aligned with everyone anchored on the same server snapshot.
+    /// A small residual offset right after a rejoin is the deliberate trade for
+    /// gapless audio; the next track change re-anchors.
     private func reconcile() {
         guard connection == .online, let player = playerRef, player.isRoomMode else { return }
         // While the buffer is starved the server clock still advances, so we
@@ -1143,6 +1162,9 @@ final class RoomsStore {
         // progress timer forward with no sound behind it.
         guard player.isPlaying, !player.isLoading else { return }
         if pendingSnap {
+            // Measurement only: fold the realized startup latency into the
+            // estimate for the next event. No corrective seek here — a seek is
+            // a re-open, and that freeze is the stutter users hear.
             pendingSnap = false
             if let issued = loadIssuedAt {
                 let latency = Date().timeIntervalSince(issued)
@@ -1150,11 +1172,6 @@ final class RoomsStore {
                     startupEwma = startupEwma == 0 ? latency : startupEwma * 0.5 + latency * 0.5
                 }
                 loadIssuedAt = nil
-            }
-            if abs(serverPos - player.currentTime) > Self.syncSnapSecs {
-                loadIssuedAt = Date()
-                pendingSnap = true
-                player.syncPosition(roomStartTarget)
             }
             return
         }
@@ -1280,10 +1297,12 @@ final class RoomsStore {
             resyncAfterStall = false
             player.enterRoomMode()
             // Aim at the live position plus the measured startup lead so the
-            // first audible frame lands on the shared playhead; the one-shot
-            // snap in `reconcile` verifies and corrects the residual.
+            // first audible frame lands on the shared playhead. No corrective
+            // seek follows: any small residual is traded for gapless audio and
+            // re-anchors on the next track change.
             let start = pb.status == "playing" ? roomStartTarget : pb.position
             player.playRoomTrack(target, queue: queueTracks, position: start, autoPlay: pb.status == "playing")
+            prewarmNextTicket()
             if pb.status == "playing" {
                 loadIssuedAt = Date()
                 pendingSnap = true

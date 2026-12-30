@@ -86,15 +86,15 @@ impl RoomOutbox {
 /// not teleport because of it (the next state message reconciles the position).
 pub const MAX_ANCHOR_LAG_SECS: f64 = 30.0;
 
-/// Residual mismatch tolerated after a sync event (join/reconnect/resume/track
-/// switch): below it the client stays quiet. The audible position structurally
-/// trails the server transport by each client's pipeline depth (ticket fetch,
-/// stream open, jitter buffer), so continuously chasing zero error only
-/// starves the buffer — steady clients stay mutually aligned because every
-/// event aims them at the same server snapshot.
-pub const SYNC_SNAP_SECS: f64 = 0.6;
-/// Drift beyond this means the pipeline really fell behind (long stall, sleep,
-/// clock sleep on the server) and one rescue re-seek is worth its gap.
+/// The audible position structurally trails the server transport by each
+/// client's pipeline depth (ticket fetch, stream open, jitter buffer). Sync is
+/// event-driven: join/reconnect/resume/track-switch aim the load once at
+/// `live + measured startup latency`; between events the client plays at 1x and
+/// stays quiet. There is deliberately no post-start snap seek — a corrective
+/// seek re-opens the stream and that freeze is the very stutter users reported.
+/// A small residual offset right after an event is the accepted trade for clean,
+/// gapless audio; the next track change re-anchors everyone on the shared server
+/// snapshot. A full pipeline collapse is still rescued (see `SYNC_RESCUE_SECS`).
 pub const SYNC_RESCUE_SECS: f64 = 5.0;
 
 pub struct RoomsState {
@@ -154,9 +154,8 @@ pub struct RoomsState {
     /// shared playhead instead of a pipeline-length behind it.
     pub startup_ewma: f64,
     /// Set when a room load or room resume was issued; the first audible tick
-    /// measures the startup latency (refining `startup_ewma`) and, if the
-    /// residual mismatch still exceeds `SYNC_SNAP_SECS`, fires exactly one
-    /// snap. Never periodic: quiet between events is the contract.
+    /// measures the realized startup latency and refines `startup_ewma` so the
+    /// next event aims closer. Measurement only — never an extra seek.
     pub pending_snap: bool,
     /// When the current room load/seek was issued, for the latency measurement.
     pub load_issued_at: Option<Instant>,
@@ -463,9 +462,34 @@ impl RoomsState {
             .collect()
     }
 
+    /// The track that follows `current_server_id` in the room's effective play
+    /// order (the shuffle permutation when one is active, the raw queue
+    /// otherwise). Used to pre-fetch the next ticket.
+    pub fn next_playback_track(&self, current_server_id: &str) -> Option<Track> {
+        let snap = self.snapshot.as_ref()?;
+        let order: &[String] = if snap.playback.shuffle_order.is_empty() {
+            &snap.queue
+        } else {
+            &snap.playback.shuffle_order
+        };
+        let idx = order.iter().position(|id| id == current_server_id)?;
+        let next_sid = order.get(idx + 1)?;
+        snap.tracks
+            .iter()
+            .find(|t| t.server_id() == *next_sid)
+            .cloned()
+    }
+
     // Connection bookkeeping ------------------------------------------------
 
     pub fn activate(&mut self, room: &SavedRoom) {
+        // Reconnecting to the same room (the common "leave -> rejoin" case) must
+        // keep the ticket cache: tickets live ~15 min, so the current track's
+        // stream URL is already resolved and rejoining skips a full ticket
+        // round-trip. Only a genuine room switch invalidates them.
+        if self.active_id.as_deref() != Some(room.id.as_str()) {
+            self.tickets.clear();
+        }
         self.active_id = Some(room.id.clone());
         self.snapshot = None;
         self.invalidate_queue();
@@ -477,7 +501,6 @@ impl RoomsState {
         };
         self.last_error = None;
         self.did_notify_unavailable = false;
-        self.tickets.clear();
         self.fresh_requests.clear();
         self.removing.clear();
         self.anchor_local = None;

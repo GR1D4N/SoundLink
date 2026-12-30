@@ -357,16 +357,67 @@ impl App {
         self.rooms.live_position() + lead
     }
 
-    /// Event-driven room sync. Alignment happens at load/reconnect/resume/track
-    /// switch (the callers arm `pending_snap`); this one-per-second tick only:
-    /// 1. measures the realized startup latency once audio is audible (refining
-    ///    `startup_ewma` so the *next* join aims closer), and fires at most one
-    ///    snap if the residual still exceeds `SYNC_SNAP_SECS`;
-    /// 2. rescues a true pipeline collapse (`SYNC_RESCUE_SECS`) with a cooled seek.
-    /// Between events it stays silent — a steady client plays at 1x and is
-    /// already aligned with every other client that anchored on the same server
-    /// snapshot, so no continuous trim (which starved the buffer and stuttered
-    /// the audio) and no periodic seeks. A newcomer never touches the others.
+    /// Fetch the *next* track's ticket into the cache while the current one
+    /// plays, so an automatic or manual track change opens the stream
+    /// immediately instead of first waiting a ticket round-trip. This is what
+    /// keeps switches from visibly stalling on "loading".
+    pub fn room_prewarm_next_ticket(&mut self) {
+        let Some(current) = self
+            .rooms
+            .snapshot
+            .as_ref()
+            .and_then(|s| s.playback.track_id.clone())
+        else {
+            return;
+        };
+        let Some(next) = self.rooms.next_playback_track(&current) else {
+            return;
+        };
+        let now = Instant::now();
+        if let Some((_, expiry)) = self.rooms.tickets.get(&next.id) {
+            if *expiry > now + Duration::from_secs(30) {
+                return; // already fresh
+            }
+        }
+        let Some(room) = self.rooms.active_room().cloned() else {
+            return;
+        };
+        let next_id = next.id;
+        let room_id = room.id.clone();
+        let base = room.base();
+        let token = room.token_for_control();
+        let track_server_id = next.server_id();
+        let net = self.net.clone();
+        let net_task = net.clone();
+        net.spawn(async move {
+            let net = net_task;
+            let Ok((url, expires_in)) =
+                resolve_room_ticket(&net, &base, &room_id, &token, &track_server_id, false).await
+            else {
+                return;
+            };
+            let expiry = Instant::now() + Duration::from_secs_f64((expires_in - 30.0).max(15.0));
+            net.ui(move |app| {
+                // Only keep the ticket if we are still in the same room.
+                if app.rooms.active_id.as_deref() == Some(room_id.as_str()) {
+                    app.rooms.tickets.insert(next_id, (url, expiry));
+                }
+            });
+        });
+    }
+
+    /// Event-driven room sync. Alignment happens at join/reconnect/resume/track
+    /// switch: each event aims its load at `live + startup_ewma` once, and the
+    /// user never hears a second correction. This one-per-second tick only
+    /// 1. silently measures how long the event actually took to go audible
+    ///    (updating `startup_ewma`, so the next join aims closer), and
+    /// 2. rescues a truly collapsed pipeline (long stall, machine sleep) with a
+    ///    cooled seek.
+    /// No post-start snap by design: a corrective seek re-opens the stream, and
+    /// that audible freeze is exactly the stutter users reported — a small
+    /// residual offset right after a rejoin is the deliberate trade for clean
+    /// audio, and the next track change re-anchors everyone on the same server
+    /// snapshot. A steady client plays at 1x and is never disturbed.
     fn room_reconcile(&mut self) {
         let room_active = self.rooms.connection == Connection::Online
             && self.playback.mode == PlaybackMode::Room
@@ -383,8 +434,6 @@ impl App {
         }
 
         if self.rooms.pending_snap {
-            // First audible tick after a room event: fold the realized startup
-            // latency into the estimate, then a single exact snap if needed.
             self.rooms.pending_snap = false;
             if let Some(issued) = self.rooms.load_issued_at.take() {
                 let latency = issued.elapsed().as_secs_f64();
@@ -396,12 +445,6 @@ impl App {
                     };
                 }
             }
-            let server_position = self.rooms.live_position();
-            if (server_position - self.player_snapshot.position).abs() > rooms::SYNC_SNAP_SECS {
-                self.rooms.load_issued_at = Some(Instant::now());
-                self.rooms.pending_snap = true;
-                self.sync_position(self.room_start_target());
-            }
             return;
         }
 
@@ -412,8 +455,7 @@ impl App {
             .last_correction_seek
             .map_or(true, |at| at.elapsed() >= Duration::from_secs(5));
         if drift.abs() > rooms::SYNC_RESCUE_SECS && cooled {
-            // Only a genuine collapse (stall, machine sleep) earns a seek; the
-            // cooldown plus the leading aim keep it from chaining gaps.
+            // Only a genuine collapse earns a seek; its cost is a known gap.
             self.rooms.last_correction_seek = Some(Instant::now());
             self.rooms.load_issued_at = Some(Instant::now());
             self.rooms.pending_snap = true;
@@ -1233,7 +1275,8 @@ impl App {
                 // Start at the live position plus the measured startup lead (the
                 // anchor folds in the transit since the server stamped the
                 // snapshot): the first audible frame should land on the shared
-                // playhead; `room_reconcile` verifies once and snaps if needed.
+                // playhead; the residual is accepted (no snap) in favour of
+                // gapless audio and re-anchors on the next track change.
                 let position = self.room_start_target();
                 self.play_room_track(target, queue, position, playback.status == "playing", false);
                 return;
@@ -1259,7 +1302,7 @@ impl App {
                 }
                 if !self.playback.playing {
                     // Resume is a sync event: aim at the live position with the
-                    // startup lead, then arm the one-shot verify/snap.
+                    // startup lead and record the issue time for measurement.
                     self.rooms.load_issued_at = Some(Instant::now());
                     self.rooms.pending_snap = true;
                     self.sync_position(self.room_start_target());

@@ -755,11 +755,13 @@ impl App {
             None
         };
         if auto_play {
-            // Arm the one-shot startup measurement + snap for `room_reconcile`.
+            // Arm the one-shot startup-latency measurement for `room_reconcile`.
             self.rooms.load_issued_at = Some(Instant::now());
             self.rooms.pending_snap = true;
         }
         self.load_current(auto_play, target, keep_retry);
+        // Warm the next track's ticket now so a switch doesn't stall on a fetch.
+        self.room_prewarm_next_ticket();
     }
 
     pub fn sync_room_queue(&mut self, tracks: Vec<Track>) {
