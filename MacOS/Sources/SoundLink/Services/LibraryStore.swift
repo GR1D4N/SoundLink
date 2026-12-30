@@ -1330,6 +1330,31 @@ final class LibraryStore {
         showToast("Плейлист удалён")
     }
 
+    /// Deletes the playlist together with every track it contained — the full
+    /// "Удалить из библиотеки" action from the sidebar context menu. Returns the
+    /// removed track ids so the caller can stop playback of a deleted current
+    /// track before the model change lands.
+    @discardableResult
+    func deletePlaylistFromLibrary(_ id: UUID) -> Set<UUID> {
+        guard let index = library.playlists.firstIndex(where: { $0.id == id }) else { return [] }
+        let playlist = library.playlists.remove(at: index)
+        selectedPlaylistIDs.remove(id)
+        if selectedPlaylistID == id {
+            selectedPlaylistID = nil
+        }
+        let trackIDs = Set(playlist.trackIDs)
+        if !trackIDs.isEmpty {
+            removeFromLibrary(trackIDs)
+        }
+        save()
+        if trackIDs.isEmpty {
+            showToast("Плейлист «\(playlist.name)» удалён из библиотеки")
+        } else {
+            showToast("Плейлист «\(playlist.name)» и его треки (\(trackIDs.count)) удалены из библиотеки")
+        }
+        return trackIDs
+    }
+
     func addTracks(_ trackIDs: [UUID], to playlistID: UUID) {
         guard let i = library.playlists.firstIndex(where: { $0.id == playlistID }) else { return }
         ensureTrackIndices()

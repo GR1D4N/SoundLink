@@ -384,33 +384,18 @@ final class RoomsStore {
                 }
             }
 
-            // Client-resolved tracks: uploads for local audio, /tracks/add for links.
-            var remoteSeeds: [Track] = []
-            var uploadFailures: [String] = []
-            for track in localTracks {
-                if let file = localFiles[track.id] {
-                    // A failed upload must not abort the whole create, but it
-                    // must not disappear either: collect the per-file reasons and
-                    // surface an aggregated warning at the end.
-                    do {
-                        _ = try await upload(file: file, track: track, serverBase: server, roomID: room.id, token: hostToken)
-                    } catch {
-                        uploadFailures.append("«\(track.displayTitle)»: \(error.localizedDescription)")
-                    }
-                } else {
-                    remoteSeeds.append(track)
-                }
-            }
-            if !uploadFailures.isEmpty {
-                let shown = uploadFailures.prefix(3).joined(separator: "; ")
-                let more = uploadFailures.count > 3 ? " и ещё \(uploadFailures.count - 3)" : ""
-                let summary = "Не загружено \(Self.filesWord(uploadFailures.count)): \(shown)\(more)"
-                lastError = lastError.map { "\($0)\n\(summary)" } ?? summary
-            }
-            if !remoteSeeds.isEmpty {
-                let payload = try RoomJSON.encoder.encode(["tracks": remoteSeeds])
-                let obj = try JSONSerialization.jsonObject(with: payload) as? [String: Any] ?? [:]
-                _ = try await requestJSON("POST", path: "/api/v1/rooms/\(room.id)/tracks/add", serverBase: server, token: hostToken, body: obj)
+            // Client-resolved tracks: uploads for local audio, /tracks/add for
+            // links. A failed upload must not abort the whole create, but it
+            // must not disappear either — seedRoom aggregates the reasons into
+            // a warning; a failed batch stays fatal (rollback below).
+            if let trackWarning = try await seedRoom(
+                server: server,
+                roomID: room.id,
+                token: hostToken,
+                tracks: localTracks,
+                localFiles: localFiles
+            ) {
+                lastError = lastError.map { "\($0)\n\(trackWarning)" } ?? trackWarning
             }
 
             // Start playing if anything landed in the queue.
@@ -689,6 +674,83 @@ final class RoomsStore {
         guard canControl, let room = activeRoom else { return }
         Task { [weak self] in
             _ = try? await self?.requestJSON("DELETE", path: "/api/v1/rooms/\(room.id)/tracks/\(id.uuidString.lowercased())", token: room.tokenForControl)
+        }
+    }
+
+    /// Bulk removal of the selected tracks ("Удалить" in the selection bar).
+    /// Goes through the socket when online, REST otherwise — the server replies
+    /// with an authoritative queue broadcast either way.
+    func removeTracks(_ ids: [UUID]) {
+        guard canControl, !ids.isEmpty else { return }
+        let trackIDs = ids.map { $0.uuidString.lowercased() }
+        send("removeTracks", args: ["trackIDs": trackIDs])
+    }
+
+    /// Drops every track from the server-side room queue (confirmation handled
+    /// by the UI before calling).
+    func clearQueue() {
+        guard canControl else { return }
+        send("clearQueue", args: [:])
+    }
+
+    // MARK: - Seeding (playlists → queue)
+
+    /// Pushes client-resolved tracks into a room: local audio uploads one by
+    /// one, the rest goes through a batched `/tracks/add`. Returns the
+    /// aggregated upload warning; throws only when the batch itself failed.
+    func seedRoom(server: String, roomID: String, token: String, tracks: [Track], localFiles: [UUID: URL]) async throws -> String? {
+        var remoteSeeds: [Track] = []
+        var uploadFailures: [String] = []
+        for track in tracks {
+            if let file = localFiles[track.id] {
+                do {
+                    _ = try await upload(file: file, track: track, serverBase: server, roomID: roomID, token: token)
+                } catch {
+                    uploadFailures.append("«\(track.displayTitle)»: \(error.localizedDescription)")
+                }
+            } else {
+                remoteSeeds.append(track)
+            }
+        }
+        var warning: String?
+        if !uploadFailures.isEmpty {
+            let shown = uploadFailures.prefix(3).joined(separator: "; ")
+            let more = uploadFailures.count > 3 ? " и ещё \(uploadFailures.count - 3)" : ""
+            warning = "Не загружено \(Self.filesWord(uploadFailures.count)): \(shown)\(more)"
+        }
+        if !remoteSeeds.isEmpty {
+            let payload = try RoomJSON.encoder.encode(["tracks": remoteSeeds])
+            let obj = try JSONSerialization.jsonObject(with: payload) as? [String: Any] ?? [:]
+            _ = try await requestJSON("POST", path: "/api/v1/rooms/\(roomID)/tracks/add", serverBase: server, token: token, body: obj)
+        }
+        return warning
+    }
+
+    /// Adds the picked playlists' tracks to the active room queue (the "+" in
+    /// the room's link field). Reports server rejections through `lastError`
+    /// (RootView turns those into toasts) and returns the queued track count.
+    func addTracksToActiveRoom(tracks: [Track], localFiles: [UUID: URL]) async -> Int {
+        guard canControl, let room = activeRoom else {
+            lastError = RoomError.forbidden.errorDescription
+            return 0
+        }
+        guard !tracks.isEmpty else { return 0 }
+        isBusy = true
+        defer { isBusy = false }
+        do {
+            if let warning = try await seedRoom(
+                server: room.serverURL,
+                roomID: room.id,
+                token: room.tokenForControl,
+                tracks: tracks,
+                localFiles: localFiles
+            ) {
+                lastError = warning
+            }
+            return tracks.count
+        } catch {
+            lastError = error.localizedDescription
+            return 0
         }
     }
 

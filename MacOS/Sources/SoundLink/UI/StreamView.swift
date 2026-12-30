@@ -118,9 +118,25 @@ struct StreamView: View {
                         .foregroundStyle(Theme.text)
                         .focused($nickFocused)
                         .onSubmit { submitLogin() }
+                        .onChange(of: nick) { _, newValue in
+                            // Nicknames are capped (server `MaxNickRunes`);
+                            // pasting longer text clips it right away.
+                            let clamped = StreamsStore.clampedNick(newValue)
+                            if clamped != newValue { nick = clamped }
+                        }
                         .padding(.horizontal, 14)
+                        .padding(.trailing, nickChars >= StreamsStore.nickMaxChars - 3 ? 52 : 14)
                         .frame(height: 40)
                         .frame(maxWidth: .infinity)
+                        .overlay(alignment: .trailing) {
+                            if nickChars >= StreamsStore.nickMaxChars - 3 {
+                                Text("\(nickChars)/\(StreamsStore.nickMaxChars)")
+                                    .font(.system(size: 11, weight: .medium))
+                                    .monospacedDigit()
+                                    .foregroundStyle(Theme.textTertiary)
+                                    .padding(.trailing, 14)
+                            }
+                        }
                         .insetField(11, focused: nickFocused)
                     Button {
                         submitLogin()
@@ -275,6 +291,7 @@ struct StreamView: View {
 
     private var draftChars: Int { draft.unicodeScalars.count }
     private var draftAtLimit: Bool { draftChars >= StreamsStore.chatMaxChars }
+    private var nickChars: Int { nick.unicodeScalars.count }
     /// Show the counter once the draft is within 10% of the limit.
     private static var chatCounterThreshold: Int { StreamsStore.chatMaxChars * 9 / 10 }
 

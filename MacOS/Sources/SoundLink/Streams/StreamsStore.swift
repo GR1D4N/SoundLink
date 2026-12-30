@@ -210,6 +210,15 @@ final class StreamsStore {
 
     /// Hard limit from the server contract (`SL_CHAT_MAX_RUNES`).
     nonisolated static let chatMaxChars = 1000
+    /// Chat login nickname cap — matches the server's `MaxNickRunes`. Longer
+    /// input is clipped while typing so a rejected login is impossible here.
+    nonisolated static let nickMaxChars = 15
+
+    nonisolated static func clampedNick(_ text: String) -> String {
+        guard text.unicodeScalars.count > nickMaxChars else { return text }
+        return String(String.UnicodeScalarView(text.unicodeScalars.prefix(nickMaxChars)))
+    }
+
     /// The client-side cooldown is the server hint + half a second so the send
     /// cannot race the token bucket across clock skew.
     nonisolated static let chatCooldownMargin: TimeInterval = 0.5
@@ -1091,7 +1100,7 @@ final class StreamsStore {
 
     func login(nick: String) async {
         guard let id = activeStreamID, let savedStream = saved.first(where: { $0.id == id }) else { return }
-        let cleaned = nick.trimmed
+        let cleaned = Self.clampedNick(nick).trimmed
         guard !cleaned.isEmpty else {
             loginError = "Введите ник"
             return

@@ -10,6 +10,9 @@ struct RoomView: View {
     @Environment(AudioPlayer.self) private var player
     @Environment(LibraryStore.self) private var store
 
+    @State private var showClearQueueConfirm = false
+    @State private var showQueuePicker = false
+
     private var selectionCount: Int { rooms.selectedTrackIDs.count }
 
     var body: some View {
@@ -51,6 +54,20 @@ struct RoomView: View {
             }
         }
         .onDisappear { rooms.clearSelection() }
+        .sheet(isPresented: $showQueuePicker) {
+            RoomQueuePickerView()
+                .environment(store)
+                .environment(rooms)
+                .presentationBackground(Color.black)
+        }
+        .sheet(isPresented: $showClearQueueConfirm) {
+            RoomClearQueueConfirmView(count: rooms.queueTracks.count) {
+                rooms.clearQueue()
+            }
+            .environment(rooms)
+            .environment(store)
+            .presentationBackground(Color.black)
+        }
     }
 
     // MARK: - Header
@@ -76,19 +93,40 @@ struct RoomView: View {
             if selectionCount > 0 {
                 selectionBar
             } else if !tracks.isEmpty, rooms.canControl {
-                Button {
-                    rooms.shuffle()
-                } label: {
-                    Image(systemName: "shuffle")
-                        .font(.system(size: 14, weight: .bold))
-                        .foregroundStyle(Theme.accent)
-                        .frame(width: 42, height: 42)
-                        .glassCircle(tint: Theme.accent.opacity(0.16), interactive: true)
-                        .contentShape(Circle())
+                HStack(spacing: 8) {
+                    Button {
+                        showClearQueueConfirm = true
+                    } label: {
+                        HStack(spacing: 6) {
+                            Image(systemName: "trash")
+                                .font(.system(size: 11, weight: .semibold))
+                            Text("Очистить очередь")
+                                .font(.system(size: 12.5, weight: .semibold))
+                        }
+                        .foregroundStyle(Theme.text)
+                        .padding(.horizontal, 14)
+                        .frame(height: 36)
+                        .glassCapsule(interactive: true)
+                        .contentShape(Capsule())
+                    }
+                    .buttonStyle(.plain)
+                    .focusEffectDisabled()
+                    .help("Удалить все треки из очереди комнаты на сервере")
+
+                    Button {
+                        rooms.shuffle()
+                    } label: {
+                        Image(systemName: "shuffle")
+                            .font(.system(size: 14, weight: .bold))
+                            .foregroundStyle(Theme.accent)
+                            .frame(width: 42, height: 42)
+                            .glassCircle(tint: Theme.accent.opacity(0.16), interactive: true)
+                            .contentShape(Circle())
+                    }
+                    .buttonStyle(.plain)
+                    .focusEffectDisabled()
+                    .help("Перемешать и включить")
                 }
-                .buttonStyle(.plain)
-                .focusEffectDisabled()
-                .help("Перемешать и включить")
             }
         }
         .padding(.horizontal, 24)
@@ -121,6 +159,17 @@ struct RoomView: View {
             .buttonStyle(.plain)
             .focusEffectDisabled()
             .help("Добавить выбранные треки в библиотеку")
+
+            if rooms.canControl {
+                Button {
+                    removeSelected()
+                } label: {
+                    selectionActionLabel(icon: "trash", title: "Удалить")
+                }
+                .buttonStyle(.plain)
+                .focusEffectDisabled()
+                .help("Удалить выбранные треки на сервере")
+            }
 
             Button {
                 rooms.clearSelection()
@@ -157,6 +206,12 @@ struct RoomView: View {
         store.addRoomTracksToLibrary(tracks)
     }
 
+    private func removeSelected() {
+        let ids = rooms.selectedTracksInQueue().map(\.id)
+        rooms.clearSelection()
+        rooms.removeTracks(ids)
+    }
+
     @ViewBuilder
     private var statusBadge: some View {
         let connected = rooms.connection == .online
@@ -182,7 +237,7 @@ struct RoomView: View {
     // MARK: - Add link
 
     private var addLinkField: some View {
-        RoomAddLinkField()
+        RoomAddLinkField(onPickPlaylists: { showQueuePicker = true })
     }
 
     // MARK: - Empty
@@ -218,15 +273,23 @@ struct RoomView: View {
 /// which extracts and broadcasts the updated queue.
 struct RoomAddLinkField: View {
     @Environment(RoomsStore.self) private var rooms
+    var onPickPlaylists: () -> Void = {}
     @State private var text = ""
     @FocusState private var focused: Bool
 
     var body: some View {
         @Bindable var rooms = rooms
         HStack(spacing: 10) {
-            Image(systemName: "plus.circle")
-                .font(.system(size: 13, weight: .semibold))
-                .foregroundStyle(Theme.accent)
+            Button(action: onPickPlaylists) {
+                Image(systemName: "plus.circle")
+                    .font(.system(size: 13, weight: .semibold))
+                    .foregroundStyle(Theme.accent)
+                    .frame(width: 20, height: 20)
+                    .contentShape(Rectangle())
+            }
+            .buttonStyle(.plain)
+            .focusEffectDisabled()
+            .help("Добавить плейлисты в очередь…")
             TextField("Добавить в комнату: ссылка, плейлист или .link…", text: $text)
                 .textFieldStyle(.plain)
                 .font(.system(size: 13))

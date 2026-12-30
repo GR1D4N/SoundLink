@@ -500,6 +500,7 @@ struct SidebarItem: View {
 struct PlaylistSidebarRow: View {
     @Environment(LibraryStore.self) private var store
     @Environment(StreamsStore.self) private var streams
+    @Environment(AudioPlayer.self) private var player
     let playlist: Playlist
 
     @State private var hovering = false
@@ -570,6 +571,15 @@ struct PlaylistSidebarRow: View {
             Divider()
             Button("Удалить плейлист", role: .destructive) {
                 store.deletePlaylist(playlist.id)
+            }
+            Button("Удалить из библиотеки", role: .destructive) {
+                // The playlist and every track it holds leave the library; stop
+                // the player first when its current track is among them.
+                let trackIDs = Set(playlist.trackIDs)
+                if let current = player.currentTrack?.id, trackIDs.contains(current) {
+                    player.stop()
+                }
+                store.deletePlaylistFromLibrary(playlist.id)
             }
         }
         .alert("Переименовать плейлист", isPresented: $showRename) {

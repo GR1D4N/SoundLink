@@ -18,6 +18,17 @@ final class StreamChatPolicyTests: XCTestCase {
         XCTAssertEqual(StreamsStore.clampedChatDraft(long).unicodeScalars.count, 1000)
     }
 
+    /// Chat login nicks are capped at 15 scalars, mirroring the server's
+    /// `MaxNickRunes`; an exact-length nick survives untouched.
+    func testNickIsClippedToTheServerLimit() {
+        XCTAssertEqual(StreamsStore.nickMaxChars, 15)
+        XCTAssertEqual(StreamsStore.clampedNick("Аня"), "Аня")
+        let exact = String(repeating: "а", count: 15)
+        XCTAssertEqual(StreamsStore.clampedNick(exact), exact)
+        let long = String(repeating: "😀", count: 20)
+        XCTAssertEqual(StreamsStore.clampedNick(long).unicodeScalars.count, 15)
+    }
+
     /// The server counts Go runes; Swift unicode scalars map one-to-one to them
     /// (an emoji is ONE scalar despite two UTF-16 units), so a 1000-emoji draft
     /// is legal while a 1200-emoji draft clips to exactly 1000.
