@@ -125,6 +125,9 @@ fn center_controls(app: &mut App, ui: &mut Ui, rect: Rect) {
         return;
     }
     let room_locked = app.rooms.active_id.is_some() && !app.rooms.can_control();
+    // In a room the transport belongs to everyone and the icons already say
+    // what they do — hover hints on prev/play/next/repeat/mute are dropped.
+    let in_room = app.rooms.active_id.is_some();
     let width = rect.width().min(520.0).max(120.0);
     let cx = rect.center().x;
 
@@ -161,7 +164,11 @@ fn center_controls(app: &mut App, ui: &mut Ui, rect: Rect) {
             Theme::TEXT_TERTIARY
         },
         has_track,
-        Some("Предыдущий"),
+        if in_room {
+            None
+        } else {
+            Some("Предыдущий")
+        },
     );
     if prev.clicked() {
         app.previous_track();
@@ -196,11 +203,13 @@ fn center_controls(app: &mut App, ui: &mut Ui, rect: Rect) {
     if play_response.clicked() {
         app.toggle_play_pause();
     }
-    play_response.on_hover_text(if app.playback.playing {
-        "Пауза"
-    } else {
-        "Воспроизвести"
-    });
+    if !in_room {
+        play_response.on_hover_text(if app.playback.playing {
+            "Пауза"
+        } else {
+            "Воспроизвести"
+        });
+    }
 
     let next = widgets::bare_icon(
         &mut controls,
@@ -212,7 +221,11 @@ fn center_controls(app: &mut App, ui: &mut Ui, rect: Rect) {
             Theme::TEXT_TERTIARY
         },
         can_next,
-        Some("Следующий"),
+        if in_room {
+            None
+        } else {
+            Some("Следующий")
+        },
     );
     if next.clicked() {
         app.next_track();
@@ -227,11 +240,13 @@ fn center_controls(app: &mut App, ui: &mut Ui, rect: Rect) {
             Theme::TEXT_SECONDARY
         },
         true,
-        Some(if app.playback.repeat {
-            "Повтор текущего трека включён"
+        if in_room {
+            None
+        } else if app.playback.repeat {
+            Some("Повтор текущего трека включён")
         } else {
-            "Повторять текущий трек"
-        }),
+            Some("Повторять текущий трек")
+        },
     );
     if repeat.clicked() {
         app.toggle_repeat();
@@ -374,6 +389,8 @@ fn locked_progress(app: &mut App, ui: &mut Ui, rect: Rect) {
 }
 
 fn volume(app: &mut App, ui: &mut Ui, rect: Rect) {
+    // Same rule as the transport: no hover hints while a room is open.
+    let in_room = app.rooms.active_id.is_some();
     let total = 30.0 + 7.0 + 95.0;
     let start_x = rect.right() - total;
     let mut child = ui.new_child(
@@ -403,11 +420,13 @@ fn volume(app: &mut App, ui: &mut Ui, rect: Rect) {
             Theme::TEXT
         },
         true,
-        Some(if muted {
-            "Включить звук"
+        if in_room {
+            None
+        } else if muted {
+            Some("Включить звук")
         } else {
-            "Выключить звук"
-        }),
+            Some("Выключить звук")
+        },
     );
     if mute.clicked() {
         app.toggle_mute();
