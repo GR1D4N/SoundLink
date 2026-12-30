@@ -850,8 +850,10 @@ fn room_add_field(app: &mut App, ui: &mut Ui) {
     let (rect, _) = ui.allocate_exact_size(Vec2::new(width, 40.0), Sense::hover());
     let rect = Rect::from_min_size(Pos2::new(rect.left() + padding, rect.top()), rect.size());
     let focused = app.ui.room_add_focus;
+    // Active field plate: solid #312945 (same accent family as the top-bar
+    // link field) instead of the translucent accent that washed out over rows.
     let fill = if focused {
-        Color32::from_rgba_unmultiplied(0x7C, 0x5C, 0xFF, 55)
+        Color32::from_rgb(0x31, 0x29, 0x45)
     } else {
         Theme::FIELD
     };
